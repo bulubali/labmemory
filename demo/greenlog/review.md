@@ -1,130 +1,100 @@
-# Stage 3 Review — GreenLog `reader.py`
+# GreenLog `reader.py` Review (`REVIEW-01`)
 
-- **Reviewed file:** `/workspace/reader.py` (unmodified)
-- **Datapack:** `labmemory-demo` (`37300b4a-6cfe-4b80-ac99-3d29c915fbeb`)
-- **Knowledge base document:** `greenlog-standards` (`d5ce4e34-d161-4dc3-b3ba-1fd45662b49f`)
-- **Review record:** `[REVIEW-01]`
-- **Overall outcome:** **PASS** (9/9 areas pass; non-blocking follow-up items noted below)
+- **Target:** [reader.py](file:///workspace/reader.py) (not modified in this stage; SHA-256: `e05fec4e05f8ed49f58e3baf5e8028457a38c21d5468fd4293356212315c16e1`)
+- **CLI / Schema:** `python3 reader.py raw clean` | input `timestamp,value` | output `timestamp,value,value_calibrated,is_spike`
+- **Datapack:** `labmemory` (`48487d51-b8fb-423d-990a-35eefb68843b`)
+- **KB Document:** `GreenLog data standards` (`b2b2aa1a-637a-4aa3-909f-75e38ff2af6c`)
+- **Overall Verdict:** **PASS** (9/9 areas pass; non-blocking observations and open project risks noted below)
 
-## Summary of Per-Area Verdicts
+## Summary Table
 
-| Area | Verdict | Cited Record IDs | Key Notes |
-| --- | --- | --- | --- |
-| Raw-file handling and output location | **PASS** | `CONV-01`, KB `greenlog-standards > File handling` (`c49391df-2069-4fdc-86bb-85089b5e5436`), `DESIGN-01-v2` | Read-only raw reads, `YYYYMMDD_sensorNN.csv` filter, resolved-path guard refusing writes inside `raw/`, atomic temp-file + `os.replace` writes to `clean/`. |
-| Timestamp handling | **PASS** | `CONV-02`, `DEAD-03`, KB `greenlog-standards > Timestamps and missing values` (`ca29cd5d-4d0c-4673-afa4-c9f9567ab782`) | Offset-aware ISO 8601 parsed directly to UTC; naive timestamps rejected; emitted as `YYYY-MM-DDTHH:MM:SSZ`. |
-| Missing-value representation (no fabricated data) | **PASS** | `CONV-02`, `DEAD-01`, KB `greenlog-standards > Timestamps and missing values` (`ca29cd5d-4d0c-4673-afa4-c9f9567ab782`) | Blank, whitespace, and `NaN` values excluded from stats, never imputed/interpolated, and emitted as `-999` in both `value` and `value_calibrated` with `is_spike = 0`. *(Caveat: literal `-999` in raw input is not detected as missing.)* |
-| Calibration | **PASS** | `FACT-02-v2` (supersedes `FACT-02`), `DECISION-01-v2`, `DESIGN-01-v2`, promoted memory `3038c3c5-df9d-4eb6-975b-206908f0dd39` | Uses active `CALIBRATION_COEFF = 1.03` (not superseded `0.98`), applied only to non-missing values. |
-| Spike detection | **PASS** | `DECISION-01-v2` (supersedes `DECISION-01`), `FACT-02-v2`, `DEAD-01`, `DESIGN-01-v2`, KB `greenlog-standards > Spike detection` (`2e399e4b-4dd1-4f1c-8c8d-93196f9a1143`) | Two-sided 5-sigma rule using file-level mean and population std dev (`ddof=0`) over non-missing values; spikes are flagged and retained, not smoothed/dropped. |
-| Sampling validation | **PASS** | `FACT-01-v2` (supersedes `FACT-01`), `DESIGN-01-v2`, `HANDOVER-01`, promoted memory `83a3be16-a2e7-4d2b-acdf-f801530fab10` | Uses active `SAMPLING_INTERVAL_SECONDS = 90.0` (not superseded `60` s); validates consecutive UTC deltas across chunks and total row span, warning to `stderr` without dropping rows or aborting. |
-| Large-file strategy | **PASS** | `DEAD-02`, `HANDOVER-01`, `DESIGN-01-v2`, KB `greenlog-standards > Known dead ends` (`1e9f8e44-7923-4d0e-bc94-a69d081b36e4`) | Two-pass stdlib `csv.reader` streaming per file with `CHUNK_SIZE = 50000`, Welford online stats, no pandas or cross-file merge. |
-| Reproducibility | **PASS** | `CONV-03`, KB `greenlog-standards > Code conventions` (`32d95e27-a5d4-4bc1-acc0-f69ca5340a54`) | `SEED: int = 42` defined; no randomness used; sorted file discovery, 1:1 row order, byte-identical repeat runs. |
-| Code style | **PASS** | `CONV-03`, KB `greenlog-standards > Code conventions` (`32d95e27-a5d4-4bc1-acc0-f69ca5340a54`) | All 13 functions carry parameter and return annotations, clear docstrings, stdlib-only. *(Minor cleanup notes: invalid `csv.writer` annotation, unused `TextIO` import, 3 unannotated module constants.)* |
+| # | Area | Verdict | Primary Datapack Records & KB Chunks Cited |
+|---|------|---------|--------------------------------------------|
+| 1 | Raw-file handling and output location | **pass** | `CONV-01` (`603c849f-45fd-4002-b430-457e422a5631`), KB *File handling* (`3addee21-a7d3-53df-9101-d812e5d2f774`), `DESIGN-01-v2` (`927c007c-0294-489c-821a-c9d7dd9d9742`) |
+| 2 | Timestamp handling | **pass** | `CONV-02` (`86e4c83d-b79d-4570-a82d-832319151a56`), `DEAD-03` (`8c822291-7fa8-41bc-ba6c-b1984a49c851`), KB *Timestamps and missing values* (`52a68550-a0c2-5cdb-860a-dae6797c2f4a`) |
+| 3 | Missing-value representation (no fabricated data) | **pass** | `CONV-02` (`86e4c83d-b79d-4570-a82d-832319151a56`), `DEAD-01` (`35aa6d2c-61ad-4b36-b817-c175229e3309`), KB *Timestamps and missing values* (`52a68550-a0c2-5cdb-860a-dae6797c2f4a`), KB *Known dead ends* (`bba00ee2-983a-54bb-87a8-f65aac10a237`) |
+| 4 | Calibration | **pass** | `FACT-02-v2` (`6873a12d-67bd-46af-acdb-f0e83ed5228a`), promoted `FACT-02-v2` (`739c8f30-230c-4583-b498-1606269e6c19` / KB chunk `735202bd-7d11-41cc-a461-14406796ace2`), superseding `FACT-02` (`b6daab70-722d-4a17-b267-b3f60098ce02`), `HANDOVER-01` (`2f1ac18f-67ee-4c2a-b18f-6662ec1f604f`) |
+| 5 | Spike detection | **pass** | `DECISION-01-v2` (`4667344c-e266-45cc-a395-121f053700a2`), KB *Spike detection* (`ce4ce5b1-ce04-52ff-95f8-2b59dfc3da01`), `DEAD-01` (`35aa6d2c-61ad-4b36-b817-c175229e3309`), `DECISION-01` (`f9e7d3e7-cb5d-4be3-93f8-883e61379c2a`), `HANDOVER-01` (`2f1ac18f-67ee-4c2a-b18f-6662ec1f604f`) |
+| 6 | Sampling validation | **pass** | `FACT-01-v2` (`2cff38b6-0a49-46fe-9a60-1b12c8ea962d`), promoted `FACT-01-v2` (`27a63139-7268-4eb1-8853-0b4c83236801` / KB chunk `7e71bf53-4219-4f01-9ecb-121ffc099f94`), superseding `FACT-01` (`673307b9-493d-4dd3-9dee-757630a51fba`), `DESIGN-01-v2` (`927c007c-0294-489c-821a-c9d7dd9d9742`) |
+| 7 | Large-file strategy | **pass** | `DEAD-02` (`4e1b8002-d814-4c07-b977-4b37c1d817f5`), KB *Known dead ends* (`bba00ee2-983a-54bb-87a8-f65aac10a237`), `HANDOVER-01` (`2f1ac18f-67ee-4c2a-b18f-6662ec1f604f`) |
+| 8 | Reproducibility | **pass** | `CONV-03` (`b637ede4-6727-4d73-b8a0-f2a8120f0a06`), KB *Code conventions* (`d0021c5f-272d-5756-bf05-70fa8081a58f`) |
+| 9 | Code style | **pass** | `CONV-03` (`b637ede4-6727-4d73-b8a0-f2a8120f0a06`), KB *Code conventions* (`d0021c5f-272d-5756-bf05-70fa8081a58f`) |
 
 ---
 
-## Detailed Review by Area
+## Detailed Per-Area Findings
 
 ### 1. Raw-file handling and output location — **PASS**
-- **Records cited:** `CONV-01`, `DESIGN-01-v2`, KB `greenlog-standards > File handling` (`c49391df-2069-4fdc-86bb-85089b5e5436`).
-- **Requirement:** Raw files (`raw/YYYYMMDD_sensorNN.csv`) are read-only and must never be overwritten; cleaned outputs go to a separate `clean/` directory preserving input filenames.
+- **Records:** `CONV-01` (`603c849f-45fd-4002-b430-457e422a5631`), KB *File handling* (`3addee21-a7d3-53df-9101-d812e5d2f774`), `DESIGN-01-v2` (`927c007c-0294-489c-821a-c9d7dd9d9742`).
 - **Evidence in `reader.py`:**
-  - `FILE_PATTERN` (line 35) restricts discovery to `^\d{8}_sensor\d{2}\.csv$`.
-  - `discover_input_files` (lines 250–256) selects matching files only.
-  - `iter_chunks` (line 77) opens raw files read-only (`"r"`, `encoding="utf-8-sig"`, `newline=""`).
-  - `is_inside_directory` (lines 173–182), `ensure_safe_output_path` (lines 185–192), and the CLI check in `main` (lines 279–284) resolve paths (including symlinks) and refuse to write into or inside `input_dir` (exit code `1`).
-  - `write_cleaned_file` (lines 195–221) creates a temp file in `output_path.parent`, writes the CSV, and commits with `os.replace(temp_path, output_path)`, preserving the input filename and cleaning up temp files on failure.
-- **Verification:** Confirmed raw file bytes were unchanged, non-matching `notes.csv` was ignored, and passing `raw/clean` as the output directory exited with code `1`.
+  - `INPUT_FILENAME_PATTERN` (line 42) matches `^\d{8}_sensor\d{2}\.csv$`, matching `YYYYMMDD_sensorNN.csv` (`find_input_files`, lines 208–218). Non-matching files are ignored.
+  - Raw files are opened read-only (`"r"`, line 97) and never modified.
+  - `main` (lines 235–242) rejects `output_dir.resolve() == input_dir.resolve()`.
+  - Each input file produces one output file with the same filename in `output_dir` (line 174), written atomically via `tempfile.mkstemp` + `os.replace` (lines 175–199) with temp-file cleanup on failure.
+  - Output header matches `timestamp,value,value_calibrated,is_spike` (line 44).
+- **Non-blocking observation:** The same-directory guard does not prevent `output_dir` from being a subdirectory inside `input_dir` (though existing raw files would still not be overwritten).
 
 ### 2. Timestamp handling — **PASS**
-- **Records cited:** `CONV-02`, `DEAD-03`, KB `greenlog-standards > Timestamps and missing values` (`ca29cd5d-4d0c-4673-afa4-c9f9567ab782`).
-- **Requirement:** Parse and store timestamps in UTC (never local time, avoiding DST 1-hour shifts) and write ISO 8601 with trailing `Z` representing the same instant.
+- **Records:** `CONV-02` (`86e4c83d-b79d-4570-a82d-832319151a56`), `DEAD-03` (`8c822291-7fa8-41bc-ba6c-b1984a49c851`), KB *Timestamps and missing values* (`52a68550-a0c2-5cdb-860a-dae6797c2f4a`).
 - **Evidence in `reader.py`:**
-  - `parse_timestamp` (lines 47–53) parses via `dt.datetime.fromisoformat`, rejects naive timestamps (`tzinfo is None`), and converts directly via `.astimezone(dt.timezone.utc)`.
-  - `format_timestamp_utc` (lines 56–58) emits `%Y-%m-%dT%H:%M:%SZ`.
-- **Verification:** Tested across a DST spring-forward transition (`2026-03-29T01:58:30+01:00` → `2026-03-29T03:00:00+02:00`), which converted cleanly to `00:58:30Z` → `01:00:00Z` (90 s delta, no warning). Naive timestamp failed with `ValueError` (exit code `1`).
-- **Minor note:** `%Y-%m-%dT%H:%M:%SZ` truncates fractional seconds if an input ever includes sub-second precision.
+  - `parse_utc` (lines 50–63) parses ISO 8601 strings (normalizing trailing `Z`/`z` to `+00:00`), rejects empty or naive timestamps (`ValueError`), and converts to `timezone.utc`. Local timezone parsing (the `DEAD-03` DST 1h shift failure) is avoided.
+  - `format_utc` (lines 66–68) converts to UTC and replaces `+00:00` with `Z`, preserving the exact instant across DST transitions (verified with `+01:00` and `+02:00` offsets in smoke testing).
 
 ### 3. Missing-value representation (no fabricated data) — **PASS**
-- **Records cited:** `CONV-02`, `DEAD-01`, KB `greenlog-standards > Timestamps and missing values` (`ca29cd5d-4d0c-4673-afa4-c9f9567ab782`).
-- **Requirement:** Missing readings are represented as `-999` in both `value` and `value_calibrated` and are never interpolated, mean-filled, or otherwise imputed.
+- **Records:** `CONV-02` (`86e4c83d-b79d-4570-a82d-832319151a56`), `DEAD-01` (`35aa6d2c-61ad-4b36-b817-c175229e3309`), KB *Timestamps and missing values* (`52a68550-a0c2-5cdb-860a-dae6797c2f4a`), KB *Known dead ends* (`bba00ee2-983a-54bb-87a8-f65aac10a237`).
 - **Evidence in `reader.py`:**
-  - `MISSING_SENTINEL: int = -999` (line 33).
-  - `parse_value` (lines 61–72) returns `None` for empty strings, whitespace-only strings, and `NaN`.
-  - Pass 1 excludes `None` from Welford statistics (lines 155–156).
-  - Pass 2 emits `[timestamp_text, -999, -999, 0]` without interpolation or imputation (lines 234–236).
-- **Verification:** Empty, whitespace, and `NaN` inputs produced `-999,-999,0`.
-- **Non-blocking caveat:** `parse_value` does not recognize a pre-existing literal `-999` in raw input as missing (nor `inf`/`-inf`). In a synthetic test, an input row with `-999` was included in the file statistics and written out as `-999,-1028.97,0`. Per `[STAGE2-IMPL-01]`, the real raw logs used blank/`NaN` missing entries, so current runs match `CONV-02`/`DEAD-01`, but hardening `parse_value` against literal `-999` and non-finite floats is recommended if raw files can ever contain pre-marked sentinels.
+  - `is_missing` (lines 71–73) treats empty/whitespace values as missing.
+  - `compute_stats` (lines 151–152) skips missing rows so they are excluded from mean and population std.
+  - `clean_file` (lines 185–188) writes `MISSING_VALUE` (`"-999"`) to both `value` and `value_calibrated` and sets `is_spike = 0`. No mean fill, interpolation, or other imputation is performed.
+- **Non-blocking observation:** `is_missing` only checks `raw_value.strip() == ""`. If a raw file ever pre-encoded a missing reading as `-999`, `reader.py` would treat it as a numeric reading and emit `value_calibrated = -1028.97` while including `-999` in file statistics (verified in edge-case test). `NaN`/`Inf` are rejected with `ValueError` in `parse_value` (lines 76–81).
 
 ### 4. Calibration — **PASS**
-- **Records cited:** `FACT-02-v2` (supersedes `FACT-02` = `0.98`), `DECISION-01-v2`, `DESIGN-01-v2`, promoted memory `3038c3c5-df9d-4eb6-975b-206908f0dd39`.
-- **Requirement:** Apply corrected calibration coefficient `1.03` (not superseded `0.98`) to non-missing values.
+- **Records:** `FACT-02-v2` (`6873a12d-67bd-46af-acdb-f0e83ed5228a`), promoted `FACT-02-v2` (`739c8f30-230c-4583-b498-1606269e6c19` / KB chunk `735202bd-7d11-41cc-a461-14406796ace2`), superseding `FACT-02` (`b6daab70-722d-4a17-b267-b3f60098ce02`), `HANDOVER-01` (`2f1ac18f-67ee-4c2a-b18f-6662ec1f604f`).
 - **Evidence in `reader.py`:**
-  - `CALIBRATION_COEFF: float = 1.03` (line 30).
-  - Applied only when `parsed.value is not None`: `calibrated = parsed.value * CALIBRATION_COEFF` (line 238), formatted with `repr(calibrated)` (line 244).
-- **Verification:** Confirmed `10.0 → 10.3`, `10.1 → 10.403`, and missing values remain `-999`.
+  - `CALIBRATION_COEFFICIENT: float = 1.03` (line 37) uses the current `FACT-02-v2` value, not the superseded `FACT-02` value `0.98`.
+  - Applied only to non-missing values (lines 156, 191); missing readings remain `"-999"`.
+  - `format_number` (lines 84–89) formats output cleanly without binary floating-point artifacts.
+- **Non-blocking observation / open risk:** `format_number` uses `.10f`, which would round non-zero magnitudes below `5e-11` to `"0"`. Also, `HANDOVER-01` flags suspected sensor 3 drift with no specified correction factor; appropriately, `reader.py` does not fabricate a per-sensor offset.
 
 ### 5. Spike detection — **PASS**
-- **Records cited:** `DECISION-01-v2` (supersedes `DECISION-01`), `FACT-02-v2`, `DEAD-01`, `DESIGN-01-v2`, KB `greenlog-standards > Spike detection` (`2e399e4b-4dd1-4f1c-8c8d-93196f9a1143`).
-- **Requirement:** Flag anomalous spikes when a reading lies more than `5σ` from the file mean using the population standard deviation over non-missing values; flag and keep rather than smoothing or dropping.
+- **Records:** `DECISION-01-v2` (`4667344c-e266-45cc-a395-121f053700a2`), KB *Spike detection* (`ce4ce5b1-ce04-52ff-95f8-2b59dfc3da01`), `DEAD-01` (`35aa6d2c-61ad-4b36-b817-c175229e3309`), `DECISION-01` (`f9e7d3e7-cb5d-4be3-93f8-883e61379c2a`), `HANDOVER-01` (`2f1ac18f-67ee-4c2a-b18f-6662ec1f604f`).
 - **Evidence in `reader.py`:**
-  - `SPIKE_SIGMA: float = 5.0` (line 31).
-  - `scan_file_stats` computes Welford online mean and M2 over non-missing values only (lines 155–156) and returns population std dev `math.sqrt(m2 / count) if count > 0 else 0.0` (line 169).
-  - `write_cleaned_file` sets `threshold = SPIKE_SIGMA * pstdev` (line 202); `write_cleaned_rows` flags `spike = 1 if abs(parsed.value - mean) > threshold else 0` (line 239) and retains the row. Missing values receive `is_spike = 0` (line 235).
-  - Because `1.03 > 0`, testing `|value - mean| > 5 * pstdev` on raw values is mathematically equivalent to testing on calibrated values.
-- **Verification:** Welford output matched `statistics.mean` and `statistics.pstdev` to `< 1e-12`; synthetic spike row (`100.0` among ~`10.0` baseline) was retained and flagged `1`.
-- **Open project context:** Per `HANDOVER-01`, suspected sensor 3 drift remains an uninvestigated open risk (no correction factor recorded yet).
+  - `SPIKE_SIGMA_THRESHOLD: float = 5.0` (line 38).
+  - `compute_stats` (lines 156–164) applies Welford's online algorithm over calibrated non-missing readings (`raw * 1.03`) and computes population standard deviation (`math.sqrt(m2 / count)`, `ddof=0`).
+  - `clean_file` (lines 171–172, 194–197) flags `is_spike = 1` strictly when `abs(calibrated - mean) > 5.0 * std_population` (and `non_missing_count > 0 and std_population > 0.0`), else `0`. Spikes are flagged, never smoothed or dropped.
+  - Edge cases verified: all-missing, constant (zero-std), and header-only files all produce `is_spike = 0` without division by zero.
+- **Non-blocking observations:** `DECISION-01`/`HANDOVER-01` previously noted the 5σ threshold was provisional pending review (unchanged in `DECISION-01-v2`). Also, `is_spike` is serialized as `"0"`/`"1"` (consistent with `IMPLEMENT-01`; `DESIGN-01` had informally written `True`/`False`).
 
 ### 6. Sampling validation — **PASS**
-- **Records cited:** `FACT-01-v2` (supersedes `FACT-01` = `60` s), `DESIGN-01-v2`, `HANDOVER-01`, promoted memory `83a3be16-a2e7-4d2b-acdf-f801530fab10`.
-- **Requirement:** Validate sampling against the active `90`-second interval (not superseded `60` s).
+- **Records:** `FACT-01-v2` (`2cff38b6-0a49-46fe-9a60-1b12c8ea962d`), promoted `FACT-01-v2` (`27a63139-7268-4eb1-8853-0b4c83236801` / KB chunk `7e71bf53-4219-4f01-9ecb-121ffc099f94`), superseding `FACT-01` (`673307b9-493d-4dd3-9dee-757630a51fba`), `DESIGN-01-v2` (`927c007c-0294-489c-821a-c9d7dd9d9742`).
 - **Evidence in `reader.py`:**
-  - `SAMPLING_INTERVAL_SECONDS = 90.0` (line 32).
-  - `scan_file_stats` (lines 122–167) maintains `prev_timestamp` across chunk boundaries, checks consecutive UTC deltas against `SAMPLING_INTERVAL_SECONDS`, and checks `expected_count = int(round(span_seconds / SAMPLING_INTERVAL_SECONDS)) + 1`, printing warnings to `stderr` without dropping rows or aborting.
-- **Verification:** A 60-second interval test file produced `Warning: ... interval 60s != expected 90s` on `stderr`, exited `0`, and retained all rows.
+  - `SAMPLING_INTERVAL_SECONDS: float = 90.0` (line 36) uses the current `FACT-01-v2` value, not the superseded `FACT-01` value `60`.
+  - `compute_stats` (lines 133–149) computes consecutive deltas between parsed UTC datetimes across chunk boundaries (`previous_ts` persists across chunks) and warns to `stderr` whenever `abs(delta_seconds - 90.0) > 1e-6`, without dropping or interpolating rows (verified in smoke test).
 
 ### 7. Large-file strategy — **PASS**
-- **Records cited:** `DEAD-02`, `HANDOVER-01`, `DESIGN-01-v2`, KB `greenlog-standards > Known dead ends` (`1e9f8e44-7923-4d0e-bc94-a69d081b36e4`).
-- **Requirement:** Avoid loading/merging all logs into memory at once (which OOMed at 8 GB); stream in chunks of `50000` rows (`CHUNK_SIZE = 50000`).
+- **Records:** `DEAD-02` (`4e1b8002-d814-4c07-b977-4b37c1d817f5`), KB *Known dead ends* (`bba00ee2-983a-54bb-87a8-f65aac10a237`), `HANDOVER-01` (`2f1ac18f-67ee-4c2a-b18f-6662ec1f604f`).
 - **Evidence in `reader.py`:**
-  - `CHUNK_SIZE: int = 50000` (line 29).
-  - Processes one file at a time using stdlib `csv.reader` (no pandas, no full-file list, no cross-file merge).
-  - Pass 1 runs in O(1) statistical state (Welford) + O(`CHUNK_SIZE`) batch buffer; Pass 2 streams output row-by-row to disk.
-- **Verification:** Tested `iter_chunks(..., chunk_size=2)` yields bounded chunks `[2, 1]`.
+  - `CHUNK_SIZE: int = 50000` (line 35).
+  - `iter_row_chunks` (lines 92–120) streams rows in bounded chunks of at most `50000`.
+  - Two streaming passes per file (`compute_stats` using O(1) Welford accumulators + `clean_file` streaming output via `csv.writer`) keep memory `O(CHUNK_SIZE)`.
+  - Files are processed sequentially; no `pandas` import or full-dataset merge exists.
+- **Non-blocking observation:** `chunk_size: int = CHUNK_SIZE` binds the default at function definition time (line 92), which is harmless as long as `CHUNK_SIZE` is treated as a constant.
 
 ### 8. Reproducibility — **PASS**
-- **Records cited:** `CONV-03`, KB `greenlog-standards > Code conventions` (`32d95e27-a5d4-4bc1-acc0-f69ca5340a54`).
-- **Requirement:** Fixed seed `42` for any randomness so runs are reproducible.
+- **Records:** `CONV-03` (`b637ede4-6727-4d73-b8a0-f2a8120f0a06`), KB *Code conventions* (`d0021c5f-272d-5756-bf05-70fa8081a58f`).
 - **Evidence in `reader.py`:**
-  - `SEED: int = 42` is declared (line 28).
-  - No randomness is imported or used anywhere in the script.
-  - `discover_input_files` sorts input files deterministically (line 252); row ordering and Welford sequential accumulation are deterministic.
-- **Verification:** Two independent runs on the same input produced byte-identical output.
+  - `SEED: int = 42` is declared (line 40); no randomness (`random`, etc.) is used anywhere in the module.
+  - `find_input_files` sorts filenames deterministically (line 218).
+  - Output uses fixed UTF-8 encoding, `\n` line terminators, ISO 8601 `Z` timestamps, and deterministic float formatting. Repeated runs produced byte-for-byte identical output in smoke testing.
 
 ### 9. Code style — **PASS**
-- **Records cited:** `CONV-03`, KB `greenlog-standards > Code conventions` (`32d95e27-a5d4-4bc1-acc0-f69ca5340a54`).
-- **Requirement:** All code/functions carry type annotations; clean, reproducible style.
+- **Records:** `CONV-03` (`b637ede4-6727-4d73-b8a0-f2a8120f0a06`), KB *Code conventions* (`d0021c5f-272d-5756-bf05-70fa8081a58f`).
 - **Evidence in `reader.py`:**
-  - AST audit verified all 13/13 functions carry parameter and return type annotations, module/function docstrings are present, and only Python stdlib modules are used.
-- **Minor non-blocking findings:**
-  1. `write_cleaned_rows` (line 225) annotates `writer: csv.writer`, which is a factory function rather than a static type (masked at runtime by `from __future__ import annotations`; would fail strict `mypy`/`pyright`). Use a `Protocol` or `Any`.
-  2. Unused import: `TextIO` (line 26).
-  3. Three module-level assignments lack annotations: `SAMPLING_INTERVAL_SECONDS = 90.0` (line 32), `FILE_PATTERN` (line 35), `OUTPUT_HEADER` (line 36).
+  - AST verification confirmed **0 unannotated parameters or return types** across all 10 functions (`parse_utc`, `format_utc`, `is_missing`, `parse_value`, `format_number`, `iter_row_chunks`, `compute_stats`, `clean_file`, `find_input_files`, `main`).
+  - All module-level constants carry explicit type annotations, and docstrings/comments clearly reference the active LabMemory records.
 
----
-
-## Records Consulted (Datapack `labmemory-demo`)
-
-- **Conventions:** `CONV-01`, `CONV-02`, `CONV-03`
-- **Active v2 facts & decisions:** `FACT-01-v2`, `FACT-02-v2`, `DECISION-01-v2`, `DESIGN-01-v2`
-- **Superseded v1 records (checked to ensure none were used):** `FACT-01`, `FACT-02`, `DECISION-01`, `DESIGN-01`
-- **Dead ends & handover:** `DEAD-01`, `DEAD-02`, `DEAD-03`, `HANDOVER-01`
-- **Implementation & promoted memories:** `[STAGE2-IMPL-01]` (`8e0477bf-5c31-4863-a4e5-0b9a5c6db29d`), `3038c3c5-df9d-4eb6-975b-206908f0dd39` (`FACT-02-v2` correction), `83a3be16-a2e7-4d2b-acdf-f801530fab10` (`FACT-01-v2` correction)
-- **Knowledge base (`greenlog-standards`, `d5ce4e34-d161-4dc3-b3ba-1fd45662b49f`):**
-  - Intro (`baea2445-ad37-48ff-9121-1c578e914957`)
-  - File handling (`c49391df-2069-4fdc-86bb-85089b5e5436`)
-  - Timestamps and missing values (`ca29cd5d-4d0c-4673-afa4-c9f9567ab782`)
-  - Spike detection (`2e399e4b-4dd1-4f1c-8c8d-93196f9a1143`)
-  - Known dead ends (`1e9f8e44-7923-4d0e-bc94-a69d081b36e4`)
-  - Code conventions (`32d95e27-a5d4-4bc1-acc0-f69ca5340a54`)
-- **Stage 3 constraint:** `/workspace/reader.py` was **not** modified during this review.
-- **Note on local tools:** `mypy`, `pyright`, `ruff`, and `flake8` are not installed in this environment; annotation checks were performed via Python `ast` and behavioral checks ran in a temporary directory under Python 3.12.3.
+## Additional Records Checked
+- `DESIGN-01` (`c87e4973-5b2e-496f-8a86-8da5ca466af7`, pointer `f0286078-92b9-4420-b51f-1d643de4e89e`) — superseded by `DESIGN-01-v2` (`927c007c-0294-489c-821a-c9d7dd9d9742`).
+- `IMPLEMENT-01` (`6386aa95-6d32-426f-ba51-3f5616cb4c9d`) — Stage 2 implementation record; note minor prose mismatch vs code (`IMPLEMENT-01` mentions `abs(value - file_mean) > 5.0 * population_std` in raw space while `reader.py` computes mean/std directly in calibrated space, matching `DECISION-01-v2`).
+- KB intro chunk (`32f45173-8ab2-53d2-90fd-b39ad0dad778`) — confirmed versioned parameters live in memory and verified against current v2 records.
+- Superseded records confirmed **not** used in `reader.py`: `FACT-01` (60 s, `673307b9-493d-4dd3-9dee-757630a51fba`), `FACT-02` (0.98, `b6daab70-722d-4a17-b267-b3f60098ce02`).

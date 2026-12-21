@@ -30,6 +30,44 @@ conversation turns with plan+reasoning, and datapack metrics.
 The Bearer token is resolved at runtime (explicit argument, then
 ``MEKO_TOKEN``/``MEKO_API_KEY``, then the Antigravity MCP config) and is
 never logged or written to disk by this module.
+
+Cloud backend (``backend="cloud"``, measured 2026-12-21 against Meko
+Cloud MCP 3.2.4 via the local surrogate relay on 127.0.0.1:18788):
+
+- MCP only, no REST: enumeration uses ``memory_get_all`` pagination
+  (page/page_size honoured, ``total_pages`` returned; listing rows
+  carry text in ``data`` without metadata, so records parse from the
+  ``LabMemory-Record-JSON`` text marker). Responses arrive as
+  ``text/event-stream``; the transport parses SSE.
+- ``memory_search`` rejects the ``filters`` argument (validation
+  error), so cloud search relies on client-side kind/status filtering.
+  Hits still carry ``score`` and ``raw_similarity_score``.
+- ``memory_update`` is NOT writer-isolated on cloud: a second
+  ``agent_id`` under the same account replaced another agent's memory
+  text and the change persisted (verified by read-back). LabMemory
+  still never edits in place; supersession adds a new version.
+- Promote moves a memory out of memory search entirely
+  (``memory_get_by_id`` then returns ``not_found``) and into knowledge
+  search, mirroring local behaviour. Cloud has no keep-as-memory, so
+  canonical records are protected by the never-promote rule alone;
+  platform self-learning could in principle promote a learning later,
+  which the demo's end-to-end chain checks would surface.
+- Knowledge upload is two-step: ``knowledgebase_upload_document``
+  returns a presigned S3 POST (url + fields); the file is POSTed to
+  S3, then ``knowledgebase_document_status`` reports ``COMPLETED``.
+  Presigned fields are credentials for one object and are never
+  logged.
+- Traces: conversation messages become visible after a few seconds
+  (async ingestion); ``context_search`` calls populate
+  ``selflearning_query_log`` rows (query text, band, best score);
+  ``track_token_usage`` records token observations. There is no
+  ``datapack_metrics`` or call-log REST on cloud; metrics come from
+  ``datapack_describe`` + ``selflearning_status``.
+- ``datapack_describe`` exposes ``datapack_ysql_connection_string``
+  (empty on the shared cloud backend; status ``active``). Meko Cloud
+  runs on YugabyteDB (Postgres-compatible) per vendor docs, but no
+  SQL surface is exposed to clients, so LabMemory claims storage via
+  Meko's memory/knowledge/artifact APIs, not direct Postgres use.
 """
 
 from __future__ import annotations
@@ -181,14 +219,28 @@ class MekoStore:
         token: str | None = None,
         agent_id: str = "labmemory:greenlog",
         create: bool = True,
+        backend: str = "local",
     ) -> None:
-        self.endpoint = endpoint or os.environ.get(
-            "MEKO_MCP_URL", "http://127.0.0.1:7777/mcp"
-        )
-        self.rest_base = os.environ.get("MEKO_REST_URL") or (
-            self.endpoint.rsplit("/mcp", 1)[0] + "/api/v1"
-        )
-        self._auth = _resolve_token(token)
+        if backend not in ("local", "cloud"):
+            raise ValueError(f"unknown Meko backend: {backend!r}")
+        self.backend = backend
+        if backend == "cloud":
+            # Meko Cloud is reached through the local surrogate relay,
+            # which injects the real credential; the adapter sends a
+            # dummy header that the relay drops.
+            self.endpoint = endpoint or os.environ.get(
+                "MEKO_CLOUD_MCP_URL", "http://127.0.0.1:18788/mcp"
+            )
+            self.rest_base = None
+            self._auth = "Bearer relay"
+        else:
+            self.endpoint = endpoint or os.environ.get(
+                "MEKO_MCP_URL", "http://127.0.0.1:7777/mcp"
+            )
+            self.rest_base = os.environ.get("MEKO_REST_URL") or (
+                self.endpoint.rsplit("/mcp", 1)[0] + "/api/v1"
+            )
+            self._auth = _resolve_token(token)
         self.agent_id = agent_id
         self._session_id: str | None = None
         self._rpc_id = 0
@@ -224,7 +276,9 @@ class MekoStore:
         except MekoError:
             pass
 
-    def _rpc(self, method: str, params: dict, *, notification: bool = False) -> dict:
+    def _rpc(
+        self, method: str, params: dict, *, notification: bool = False, _attempt: int = 0
+    ) -> dict:
         self._rpc_id += 1
         body: dict = {"jsonrpc": "2.0", "method": method, "params": params}
         if not notification:
@@ -240,22 +294,59 @@ class MekoStore:
             self.endpoint, data=json.dumps(body).encode("utf-8"), headers=headers
         )
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
+            with urllib.request.urlopen(request, timeout=120) as response:
                 self._session_id = (
                     response.headers.get("Mcp-Session-Id") or self._session_id
                 )
+                if notification:
+                    response.read()
+                    return {}
+                content_type = response.headers.get_content_type()
+                if content_type == "text/event-stream":
+                    return self._read_sse_result(response, self._rpc_id)
                 raw = response.read()
         except urllib.error.HTTPError as exc:
+            if exc.code in (429, 502, 503) and _attempt < 2:
+                # Transient gateway/rate-limit responses from the
+                # hosted endpoint: bounded retry with backoff.
+                time.sleep(2 * (_attempt + 1))
+                return self._rpc(
+                    method, params, notification=notification, _attempt=_attempt + 1
+                )
             raise MekoError(f"http_{exc.code}", exc.read()[:300].decode("utf-8", "replace"))
         except urllib.error.URLError as exc:
             raise MekoError("unreachable", str(exc.reason))
-        if notification or not raw:
+        if not raw:
             return {}
         payload = json.loads(raw)
         if "error" in payload and payload["error"]:
             error = payload["error"]
             raise MekoError(str(error.get("code", "rpc_error")), str(error.get("message", "")))
         return payload.get("result", {})
+
+    @staticmethod
+    def _read_sse_result(response, request_id: int) -> dict:
+        """Read a Streamable HTTP event stream until the matching result."""
+        data_lines: list[bytes] = []
+        while True:
+            line = response.readline()
+            if not line:
+                raise MekoError("sse_eof", "event stream ended before the result")
+            line = line.rstrip(b"\r\n")
+            if line.startswith(b"data:"):
+                data_lines.append(line[5:].lstrip(b" "))
+            elif not line and data_lines:
+                payload = json.loads(b"\n".join(data_lines))
+                data_lines = []
+                if payload.get("id") != request_id:
+                    continue
+                if payload.get("error"):
+                    error = payload["error"]
+                    raise MekoError(
+                        str(error.get("code", "rpc_error")),
+                        str(error.get("message", "")),
+                    )
+                return payload.get("result", {})
 
     def _tool(self, name: str, arguments: dict) -> object:
         result = self._rpc("tools/call", {"name": name, "arguments": arguments})
@@ -265,6 +356,9 @@ class MekoStore:
             if isinstance(item, dict) and item.get("type") == "text":
                 text = item.get("text", "")
                 break
+        if result.get("isError"):
+            # Cloud validation failures arrive as isError with plain text.
+            raise MekoError("tool_error", text[:300])
         if not text:
             return result
         try:
@@ -276,6 +370,11 @@ class MekoStore:
         return parsed
 
     def _rest(self, method: str, path: str, body: dict | None = None) -> object:
+        if self.rest_base is None:
+            raise MekoError(
+                "not_supported_on_cloud",
+                f"REST {method} {path} has no Meko Cloud equivalent",
+            )
         headers = {
             "Authorization": self._auth,
             "Accept": "application/json",
@@ -372,18 +471,34 @@ class MekoStore:
     def _all_records(self) -> list[MemoryRecord]:
         """Every LabMemory record in the datapack, insertion order.
 
-        Enumerates via REST pagination (the local MCP ``memory_get_all``
-        returns only the 20 newest). Non-LabMemory memories are skipped.
+        Locally enumerates via REST pagination (the local MCP
+        ``memory_get_all`` returns only the 20 newest). On cloud,
+        ``memory_get_all`` paginates properly (page/page_size with
+        ``total_pages``); listing rows carry text in ``data`` without
+        metadata, so records parse from the text marker.
+        Non-LabMemory memories are skipped.
         """
         collected: list[tuple[str, int, MemoryRecord]] = []
         sequence = 0
         page = 1
         while True:
-            data = self._rest(
-                "GET",
-                f"/memories?datapack_id={self.datapack_id}&scope=memories"
-                f"&page={page}&page_size=100",
-            )
+            if self.backend == "cloud":
+                data = self._tool(
+                    "memory_get_all",
+                    {
+                        "conversation_id": self.conversation_id,
+                        "datapack_id": self.datapack_id,
+                        "agent_id": self.agent_id,
+                        "page": page,
+                        "page_size": 100,
+                    },
+                )
+            else:
+                data = self._rest(
+                    "GET",
+                    f"/memories?datapack_id={self.datapack_id}&scope=memories"
+                    f"&page={page}&page_size=100",
+                )
             memories = data.get("memories", []) if isinstance(data, dict) else []
             for memory in memories:
                 record = _parse_record(memory.get("data", ""))
@@ -396,8 +511,9 @@ class MekoStore:
             if page >= total_pages:
                 break
             page += 1
-        # REST returns newest first; insertion order is created_at ascending,
-        # with later pages holding older rows (sequence breaks ties).
+        # Listings return newest first; insertion order is created_at
+        # ascending, with later pages holding older rows (sequence
+        # breaks ties).
         collected.sort(key=lambda item: (item[0], -item[1]))
         records = [record for _, _, record in collected]
         return self._apply_statuses(records)
@@ -440,6 +556,27 @@ class MekoStore:
         records = self._records_by_id()
         record = records.get(record_id)
         if record is None:
+            # Recovery path: a foreign in-place edit (possible on
+            # cloud, where memory_update is not writer-isolated) can
+            # strip the text marker and hide the record from
+            # enumeration. If its UUID is known from an earlier
+            # enumeration/search, fetch it directly and rebuild from
+            # metadata.
+            memory_uuid = self._uuid_by_record_id.get(record_id)
+            if memory_uuid:
+                raw = self._tool(
+                    "memory_get_by_id",
+                    {
+                        "memory_id": memory_uuid,
+                        "conversation_id": self.conversation_id,
+                        "datapack_id": self.datapack_id,
+                        "agent_id": self.agent_id,
+                    },
+                )
+                if isinstance(raw, dict):
+                    parsed = _parse_record(raw.get("memory", ""), raw.get("metadata"))
+                    if parsed is not None:
+                        return parsed
             return None
         memory_uuid = self._uuid_by_record_id.get(record_id)
         if memory_uuid:
@@ -494,14 +631,17 @@ class MekoStore:
             "datapack_id": self.datapack_id,
             "agent_id": self.agent_id,
             "limit": max(50, limit * 10),
-            "filters": json.dumps(filters),
         }
+        if self.backend == "local":
+            # Cloud memory_search rejects unknown arguments; namespace
+            # and kind filtering happen client-side there.
+            args["filters"] = json.dumps(filters)
         try:
             raw = self._tool("memory_search", args)
         except MekoError as exc:
             if exc.code != "filters_not_supported":
                 raise
-            args.pop("filters")
+            args.pop("filters", None)
             raw = self._tool("memory_search", args)
         hits = raw.get("results", []) if isinstance(raw, dict) else []
         statuses = {r.id: r.status for r in self._all_records()}
@@ -589,6 +729,26 @@ class MekoStore:
     def uuid_for(self, record_id: str) -> str | None:
         if record_id not in self._uuid_by_record_id:
             self._all_records()
+            return self._uuid_by_record_id.get(record_id)
+        # A cached UUID can go stale when the datapack is wiped and
+        # reseeded by another store instance (cloud test rotation).
+        # Verify it still resolves; refresh once if not.
+        cached = self._uuid_by_record_id[record_id]
+        try:
+            self._tool(
+                "memory_get_by_id",
+                {
+                    "memory_id": cached,
+                    "conversation_id": self.conversation_id,
+                    "datapack_id": self.datapack_id,
+                    "agent_id": self.agent_id,
+                },
+            )
+        except MekoError as exc:
+            if exc.code != "not_found":
+                raise
+            self._uuid_by_record_id.pop(record_id, None)
+            self._all_records()
         return self._uuid_by_record_id.get(record_id)
 
     def metadata_for(self, record_id: str) -> dict | None:
@@ -615,6 +775,19 @@ class MekoStore:
         )
 
     def metrics(self, days: int = 0) -> object:
+        if self.backend == "cloud":
+            # No datapack_metrics on cloud; describe + self-learning
+            # status carry the equivalent counters.
+            return {
+                "describe": self.describe(),
+                "selflearning": self._tool(
+                    "selflearning_status",
+                    {
+                        "conversation_id": self.conversation_id,
+                        "datapack_id": self.datapack_id,
+                    },
+                ),
+            }
         return self._tool(
             "datapack_metrics",
             {
@@ -640,6 +813,8 @@ class MekoStore:
     def upload_knowledge_file(self, path: str | Path, *, timeout_s: float = 180.0) -> dict:
         """Upload a local file to the datapack knowledge base and wait for indexing."""
         file_path = Path(path).expanduser().resolve()
+        if self.backend == "cloud":
+            return self._upload_knowledge_cloud(file_path, timeout_s=timeout_s)
         result = self._tool(
             "knowledgebase_upload_file",
             {
@@ -670,6 +845,92 @@ class MekoStore:
                     info["status"] = status
                     break
                 time.sleep(2.0)
+        return info
+
+    def _upload_knowledge_cloud(self, file_path: Path, *, timeout_s: float) -> dict:
+        """Cloud upload: presigned S3 POST, then poll document status.
+
+        The presigned fields are single-object credentials: they are
+        used for the POST and never logged or returned.
+        """
+        import hashlib
+        import mimetypes
+
+        data = file_path.read_bytes()
+        result = self._tool(
+            "knowledgebase_upload_document",
+            {
+                "filename": file_path.name,
+                "size": len(data),
+                "content_hash": hashlib.sha256(data).hexdigest(),
+                "content_head_base64": base64.b64encode(data[:3072]).decode("ascii"),
+                "conversation_id": self.conversation_id,
+                "datapack_id": self.datapack_id,
+                "agent_id": self.agent_id,
+            },
+        )
+        info = result if isinstance(result, dict) else {"result": result}
+        document_key = info.get("key") or info.get("document_key")
+        fields = info.get("fields") or {}
+        url = info.get("url")
+        if not document_key:
+            document_key = fields.get("key")
+        # Strip single-object credentials from anything returned/logged.
+        info = {k: v for k, v in info.items() if k not in ("fields", "url")}
+        if not info.get("already_uploaded"):
+            if not url or not fields:
+                raise MekoError("kb_upload_no_presign", str(info)[:300])
+            boundary = "----labmemory" + uuid.uuid4().hex
+            parts = []
+            for name, value in fields.items():
+                parts.append(
+                    f"--{boundary}\r\nContent-Disposition: form-data; "
+                    f"name=\"{name}\"\r\n\r\n{value}\r\n".encode("utf-8")
+                )
+            content_type = (
+                mimetypes.guess_type(file_path.name)[0] or "application/octet-stream"
+            )
+            parts.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
+                f"filename=\"{file_path.name}\"\r\nContent-Type: {content_type}\r\n\r\n".encode("utf-8")
+                + data
+                + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            )
+            request = urllib.request.Request(
+                url,
+                data=b"".join(parts),
+                method="POST",
+                headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            )
+            try:
+                with urllib.request.urlopen(request, timeout=120) as response:
+                    if response.status not in (200, 201, 204):
+                        raise MekoError(f"kb_upload_http_{response.status}", "S3 POST")
+            except urllib.error.HTTPError as exc:
+                raise MekoError(f"kb_upload_http_{exc.code}", "S3 POST")
+            except urllib.error.URLError as exc:
+                raise MekoError("kb_upload_unreachable", str(exc.reason))
+        if document_key:
+            deadline = time.time() + timeout_s
+            while time.time() < deadline:
+                status = self._tool(
+                    "knowledgebase_document_status",
+                    {
+                        "document_key": document_key,
+                        "conversation_id": self.conversation_id,
+                        "datapack_id": self.datapack_id,
+                        "agent_id": self.agent_id,
+                    },
+                )
+                state = ""
+                if isinstance(status, dict):
+                    state = str(
+                        status.get("document_status") or status.get("state") or ""
+                    ).lower()
+                if state in ("completed", "failed", "abandoned", "oversized"):
+                    info["status"] = {"state": state, "raw": status}
+                    break
+                time.sleep(3.0)
         return info
 
     def search_knowledge(self, query: str, *, limit: int = 10) -> object:
@@ -717,7 +978,16 @@ class MekoStore:
         raise MekoError("artifact_read_failed", str(result)[:300])
 
     def learnings(self) -> list[dict]:
-        """Memories waiting for a keep/promote decision (REST scope=learnings)."""
+        """Memories waiting for a keep/promote decision (REST scope=learnings).
+
+        Cloud exposes no learnings listing; every unpromoted memory
+        counts as a learning there (``learnings_count`` in describe).
+        """
+        if self.backend == "cloud":
+            raise MekoError(
+                "not_supported_on_cloud",
+                "cloud has no learnings listing; see datapack_describe learnings_count",
+            )
         data = self._rest(
             "GET",
             f"/memories?datapack_id={self.datapack_id}&scope=learnings&page=1&page_size=100",
@@ -736,6 +1006,16 @@ class MekoStore:
         )
 
     def keep_memories(self, memory_uuids: list[str]) -> object:
+        if self.backend == "cloud":
+            # No keep-as-memory on cloud. Canonical records stay in
+            # memory search unless promoted; LabMemory never promotes
+            # them, so this is a documented no-op rather than a failure.
+            return {
+                "kept": False,
+                "reason": "cloud has no keep-as-memory; canonical records "
+                          "are protected by the never-promote rule",
+                "memory_ids": memory_uuids,
+            }
         return self._rest(
             "POST",
             "/keep-as-memory",
@@ -804,6 +1084,26 @@ class MekoStore:
             },
         )
 
+    def track_token_usage(
+        self,
+        *,
+        name: str,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        model: str | None = None,
+    ) -> object:
+        """Record a token-usage observation on the conversation trace."""
+        args: dict = {
+            "conversation_id": self.conversation_id,
+            "datapack_id": self.datapack_id,
+            "name": name,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+        }
+        if model:
+            args["model"] = model
+        return self._tool("track_token_usage", args)
+
     def conversation(self, *, include_messages: bool = True) -> object:
         return self._tool(
             "conversation_get",
@@ -822,7 +1122,22 @@ class MekoStore:
         tool: str | None = None,
         failed: bool | None = None,
     ) -> object:
-        """Meko call log (decision-trace substrate): tools, agents, hit ids."""
+        """Meko call log (decision-trace substrate): tools, agents, hit ids.
+
+        On cloud the equivalent evidence is the self-learning query
+        log (populated by ``context_search``) plus conversation
+        messages; there is no per-tool call REST.
+        """
+        if self.backend == "cloud":
+            return self._tool(
+                "selflearning_query_log",
+                {
+                    "conversation_id": self.conversation_id,
+                    "datapack_id": self.datapack_id,
+                    "band": "all",
+                    "page": 1,
+                },
+            )
         params = {}
         if agent:
             params["agent"] = agent
@@ -835,9 +1150,22 @@ class MekoStore:
 
     def call_contents_setting(self) -> object:
         """Whether call contents (query text/scores) are kept in traces."""
+        if self.backend == "cloud":
+            return {
+                "kept": True,
+                "source": "selflearning_query_log rows carry query text, "
+                          "band, and best score; conversation messages "
+                          "carry input/output/plan/reasoning",
+            }
         return self._rest("GET", "/settings/call-contents")
 
     def memory_history(self, record_id: str) -> object:
+        if self.backend == "cloud":
+            raise MekoError(
+                "not_supported_on_cloud",
+                "cloud has no per-memory history endpoint; LabMemory "
+                "version chains are computed from supersedes links",
+            )
         memory_uuid = self.uuid_for(record_id)
         if not memory_uuid:
             raise MekoError("record_not_found", record_id)
@@ -847,9 +1175,25 @@ class MekoStore:
 
     def open_questions(self) -> object:
         """Weak searches Meko recorded as open context gaps."""
+        if self.backend == "cloud":
+            # selflearning_shortfalls needs a todo_id from
+            # selflearning_status; surface the status todos instead.
+            return self._tool(
+                "selflearning_status",
+                {
+                    "conversation_id": self.conversation_id,
+                    "datapack_id": self.datapack_id,
+                },
+            )
         return self._rest("GET", f"/datapacks/{self.datapack_id}/questions?state=open")
 
     def teach_question(self, key: str, text: str) -> object:
+        if self.backend == "cloud":
+            raise MekoError(
+                "not_supported_on_cloud",
+                "cloud shortfalls are read-only via MCP; teach via "
+                "knowledge upload or memory_add instead",
+            )
         return self._rest(
             "POST",
             f"/datapacks/{self.datapack_id}/questions/teach",
@@ -857,6 +1201,11 @@ class MekoStore:
         )
 
     def mark_question(self, key: str, state: str) -> object:
+        if self.backend == "cloud":
+            raise MekoError(
+                "not_supported_on_cloud",
+                "cloud shortfalls are read-only via MCP",
+            )
         return self._rest(
             "POST",
             f"/datapacks/{self.datapack_id}/questions/mark",
@@ -864,6 +1213,18 @@ class MekoStore:
         )
 
     def promoted_memories(self) -> object:
+        if self.backend == "cloud":
+            return self._tool(
+                "memory_get_all",
+                {
+                    "conversation_id": self.conversation_id,
+                    "datapack_id": self.datapack_id,
+                    "agent_id": self.agent_id,
+                    "promoted": True,
+                    "page": 1,
+                    "page_size": 100,
+                },
+            )
         return self._rest(
             "GET", f"/promoted-memories?datapack_id={self.datapack_id}"
         )

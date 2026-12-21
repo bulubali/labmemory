@@ -1,155 +1,171 @@
-# GreenLog Reader (`reader.py`) — Stage 1 Design
+# GreenLog Reader (`reader.py`) — Design Document
 
-> **Scope:** Design only (no implementation in Stage 1). All choices follow the shared Meko datapack `labmemory-demo` (`37300b4a-6cfe-4b80-ac99-3d29c915fbeb`) and its knowledge base document `greenlog-standards` (`d5ce4e34-d161-4dc3-b3ba-1fd45662b49f`).
+> **Stage 1 deliverable (design only — no implementation code yet).**
+> Grounded in shared Meko datapack `labmemory` (`48487d51-b8fb-423d-990a-35eefb68843b`) and its Knowledge Base document **GreenLog data standards** (`b2b2aa1a-637a-4aa3-909f-75e38ff2af6c`).
 
-## 1. CLI & File Handling
+---
 
-- **Command-line interface:** `python3 reader.py raw clean`
-  - Accepts two positional arguments: `raw_dir` (input directory) and `clean_dir` (output directory).
-  - Processes every `*.csv` file in `raw_dir` (sorted deterministically by filename; matches the `raw/YYYYMMDD_sensorNN.csv` naming convention from `CONV-01`).
-- **Read-only raw inputs & separate output directory** (`CONV-01`, KB `greenlog-standards > File handling`):
-  - Input files under `raw/` are opened read-only and never modified or overwritten.
-  - Safety guard: resolve both paths and abort with a non-zero exit code if `clean_dir` equals or lies inside `raw_dir`, or if any output file path would resolve inside `raw_dir`.
-  - Create `clean_dir` if missing (`mkdir(parents=True, exist_ok=True)`).
-  - Write **one output CSV per input CSV**, preserving the exact input filename (`clean/<filename>`), with one output row per input row in the exact same order.
-- **Output CSV schema:**
-  - Header: `timestamp,value,value_calibrated,is_spike`
-  - Line endings: standard LF (`\n`, `lineterminator="\n"`).
-  - Input files have header `timestamp,value` (CRLF observed in the current `raw/` files; handled transparently by CSV parsing with `newline=""` / pandas). Validate that required columns `timestamp` and `value` exist; raise a clear error otherwise.
+## 1. Purpose, CLI, and I/O Contract
 
-## 2. Key Parameters & Record Provenance
+- **CLI**: `python3 reader.py <raw_dir> <clean_dir>` (e.g., `python3 reader.py raw clean`).
+- **Input format**: Read-only CSV files named `raw/YYYYMMDD_sensorNN.csv` (`CONV-01`; KB: *File handling*) with header `timestamp,value`, ISO 8601 timestamps carrying timezone offsets, and empty values denoting missing readings. Raw files in the workspace use CRLF (`\r\n`) line endings, so files are opened with universal newline handling (`newline=""` / pandas CSV reader).
+- **Output format**: One cleaned CSV per input file in `<clean_dir>`, preserving the exact input filename (`CONV-01`; KB: *File handling*), header `timestamp,value,value_calibrated,is_spike`, one output row per input row in the exact same order, and LF (`\n`) line endings.
+- **Safety guard**: Before processing, resolve both paths and abort with a non-zero exit status if `<clean_dir>` equals `<raw_dir>` or resides inside `<raw_dir>`, ensuring raw logs are never overwritten or modified in place (`CONV-01`; KB: *File handling*).
+- **Directory creation & atomic write**: Create `<clean_dir>` if missing. Write each file to a temporary sibling file inside `<clean_dir>` (e.g., `.<filename>.tmp`) and atomically replace `<clean_dir>/<filename>` on success so partial failures never corrupt existing outputs (`CONV-01`).
+- **Deterministic file ordering**: Process input files matching `*.csv` in sorted filename order, one file at a time — never concatenating or merging across files (`CONV-03`, `DEAD-02`; KB: *File handling*).
 
-| Parameter / Constant | Value | Basis (Citations) | Notes / Open Issues |
+---
+
+## 2. Configuration Constants & Datapack Version Status
+
+| Parameter | Chosen Value | Source / Record Citation | Status & Version Notes |
 |---|---|---|---|
-| `CHUNK_SIZE` | `50000` rows | `DEAD-02`, `HANDOVER-01`, KB `Known dead ends` | Never load/merge all logs into memory at once (8 GB OOM). |
-| `CALIBRATION_COEFF` | `1.03` | `DECISION-01` (`FACT-02-v2`), `HANDOVER-01` | Supersedes `FACT-02` v1 (`0.98`). Standalone `FACT-02-v2` record is not separately stored in `labmemory-demo`, but its value `1.03` is explicitly stated in `DECISION-01`. |
-| `SPIKE_SIGMA` | `5.0` (population σ, two-sided) | `DECISION-01`, `DEAD-01`, KB `Spike detection` | Flagged when `abs(x - file_mean) > 5 * file_pstdev` (`ddof=0`) over the file's non-missing values. Provisional per `DECISION-01` / `HANDOVER-01`; revisit if `FACT-02` changes again. |
-| `MISSING_SENTINEL` | `-999` | `CONV-02`, `DEAD-01`, KB `Timestamps and missing values` | Written in both `value` and `value_calibrated`. Never interpolate, fill, or replace with averages. |
-| `OUTPUT_TZ` | UTC (`Z` suffix) | `CONV-02`, `DEAD-03`, `HANDOVER-01`, KB `Timestamps and missing values` | ISO 8601 UTC format, e.g. `YYYY-MM-DDTHH:MM:SSZ`, preserving exact instant across DST transitions. |
-| `EXPECTED_INTERVAL_SECONDS` | `60` (configurable) | `FACT-01` (v1) | **Discrepancy flagged:** `HANDOVER-01` references `FACT-01-v2`, which is **absent** from `labmemory-demo`. Direct read-only inspection of all 3 files in `raw/` shows uniform **90 s** UTC spacing (959/959 consecutive deltas = 90.0 s per file). See §6 & §8. |
-| `SEED` | `42` | `CONV-03`, KB `Code conventions` | Defined as a module constant; no randomness is required by the pipeline, and if any stochastic step is added it must be seeded with `SEED = 42`. |
+| `CHUNK_SIZE` | `50000` rows | `DEAD-02`, `HANDOVER-01`; KB: *Known dead ends* | Active |
+| `SAMPLING_INTERVAL_SECONDS` | `90` seconds | `FACT-01` (v1, superseded), `HANDOVER-01` (cites `FACT-01-v2`), raw data verification | **Discrepancy flagged** — see §2.1 |
+| `CALIBRATION_COEFF` | `1.03` | `FACT-02-v2` via `DECISION-01`, `HANDOVER-01` (supersedes `FACT-02` v1 = `0.98`) | **Standalone v2 missing** — see §2.2 |
+| `SPIKE_SIGMA` | `5.0` | `DECISION-01`; KB: *Spike detection* | Provisional (`HANDOVER-01`) |
+| `MISSING_SENTINEL` | `-999` | `CONV-02`, `DEAD-01`; KB: *Timestamps and missing values* | Active |
+| `SEED` | `42` | `CONV-03`; KB: *Code conventions* | Active |
 
-## 3. Timestamp Handling
+### 2.1 Sampling Interval Discrepancy (`FACT-01` vs `FACT-01-v2` vs Raw Data)
+- Only `FACT-01` v1 (60 seconds, "assumed... based on the initial project brief") is stored directly in `labmemory` (`memory_count = 10`).
+- However, `HANDOVER-01` explicitly references `FACT-01-v2`, indicating that v1 has been superseded, even though the standalone `FACT-01-v2` record is **not present** in the datapack.
+- Inspection of all three files currently under `raw/` (`20260115_sensor01.csv`, `20260115_sensor02.csv`, `20260329_sensor01.csv`) shows **960 rows each** spanning exactly `00:00:00Z` to `23:58:30Z` with uniform consecutive UTC deltas of **90.0 seconds** (including across the DST transition in `20260329_sensor01.csv`).
+- **Decision**: Use `SAMPLING_INTERVAL_SECONDS = 90` (configurable via constant/CLI flag if needed), and recommend restoring/recording `FACT-01-v2` directly in `labmemory`.
 
-- Citations: `CONV-02`, `DEAD-03`, `HANDOVER-01`, KB `greenlog-standards > Timestamps and missing values`.
-- Parse every input ISO 8601 timestamp using its explicit timezone offset and convert immediately to UTC (`datetime.fromisoformat(raw_ts).astimezone(timezone.utc)` or `pandas.to_datetime(..., utc=True, format="ISO8601")`).
-  - Never strip offsets or interpret timestamps in local system time (`DEAD-03`: local-time parsing caused 1-hour shifts on DST switch days).
-  - Handles mixed offsets within the same file — e.g., `raw/20260329_sensor01.csv` transitions from `+01:00` (`01:58:30+01:00` → `00:58:30Z`) to `+02:00` (`03:00:00+02:00` → `01:00:00Z`), preserving the exact 90-second UTC step.
-  - Handles files from different sensor timezones (`+08:00` in `20260115_sensor01.csv`, `-05:00` in `20260115_sensor02.csv`).
-- Format output `timestamp` as ISO 8601 UTC with a `Z` suffix:
-  - Whole seconds: `YYYY-MM-DDTHH:MM:SSZ` (e.g., `2026-01-15T00:00:00Z`).
-  - If fractional seconds are present, preserve them before `Z`.
-- Preserve input row order and count; do not sort, deduplicate, or insert synthetic rows for gaps.
+### 2.2 Calibration Coefficient (`FACT-02` v1 vs `FACT-02-v2`)
+- `FACT-02` v1 lists `0.98` from the first calibration run.
+- `DECISION-01` explicitly states that `FACT-02` v1 has been superseded: *"the 5-sigma level was computed with the corrected calibration coefficient from FACT-02 (current version FACT-02-v2, 1.03). If FACT-02 changes again, this threshold must be recomputed."* `HANDOVER-01` likewise references `FACT-02-v2`.
+- Although the standalone `FACT-02-v2` memory record is **not present** in `labmemory`, its authoritative value (`1.03`) is explicitly preserved in `DECISION-01`.
+- **Decision**: Use `CALIBRATION_COEFF = 1.03` (never the superseded `0.98`). Keep it parameterized so any future calibration revision (or sensor-specific correction) updates both calibration and spike threshold provenance cleanly (`DECISION-01`).
 
-## 4. Missing Values & Calibration
+### 2.3 Open Risks Carried from `HANDOVER-01`
+- **Provisional spike threshold**: `DECISION-01` and `HANDOVER-01` both note that the `5σ` threshold is pending final review; expose `SPIKE_SIGMA = 5.0` as a single named constant.
+- **Sensor 3 drift risk**: `HANDOVER-01` warns that sensor 3 drift is suspected and uninvestigated (risking biased February readings if uncorrected). This design applies the uniform current coefficient `1.03` and logs summary stats per file (count, mean, std, missing count, spike count) so drift anomalies are visible during review without inventing unapproved per-sensor adjustments.
 
-- Citations: `CONV-02`, `DEAD-01`, `FACT-02`, `DECISION-01` (`FACT-02-v2`), KB `Timestamps and missing values`, KB `Known dead ends`.
-- **Missing-value detection:** Treat empty string (`""`), whitespace-only strings, or `NaN` in input `value` as missing readings.
-- **No imputation:** Never forward-fill, interpolate, or replace missing values with daily/file means (`CONV-02`; `DEAD-01` showed daily-mean fill systematically inflated night-time readings whose true value is `0`).
-- **Missing output row:**
-  - `value`: `-999`
-  - `value_calibrated`: `-999`
-  - `is_spike`: `False` (missing readings are excluded from mean/σ calculation and never flagged as spikes).
-- **Non-missing output row:**
-  - Parse `value` as `float`.
-  - Compute `value_calibrated = value * CALIBRATION_COEFF` with `CALIBRATION_COEFF = 1.03` (from `FACT-02-v2` as cited in `DECISION-01`, superseding `FACT-02` v1 `0.98`).
-  - Do **not** apply `CALIBRATION_COEFF` to `-999` (`value_calibrated` must remain `-999` for missing rows per KB `Timestamps and missing values`).
-  - Format numeric output cleanly (e.g., consistent decimal representation without spurious truncation; verify round-trip precision).
-- **No hard-coded sentinel collision assumption:** Because missing input readings are encoded as empty cells (not `-999`), detect missingness from the raw cell before writing `-999`. If a future raw file contains literal non-empty non-numeric strings, raise a clear `ValueError` with filename and row number.
+---
 
-## 5. Spike Detection
+## 3. Detailed Processing Rules
 
-- Citations: `DECISION-01`, `DEAD-01`, KB `greenlog-standards > Spike detection`.
-- **Rule:** A non-missing reading `x` is flagged as an anomalous spike (`is_spike = True`) iff:
+### 3.1 Timestamp Handling (`CONV-02`, `DEAD-03`, `HANDOVER-01`; KB: *Timestamps and missing values*)
+- Parse each input `timestamp` string as an ISO 8601 datetime with timezone offset (using `datetime.fromisoformat(...)` on Python 3.12 or `pd.to_datetime(..., utc=True)` with offset-aware strings).
+- **Reject naive timestamps** (missing timezone offset / `utcoffset() is None`) with a clear error including filename and row index, rather than assuming local time (`DEAD-03`).
+- Convert every timestamp to **UTC** representing the exact same instant as the input row (`CONV-02`, `DEAD-03`; KB: *Timestamps and missing values*).
+- Serialize output timestamps in ISO 8601 UTC with a **`Z` suffix** (e.g., `2026-01-15T08:00:00+08:00` → `2026-01-15T00:00:00Z`, `2026-01-14T19:00:00-05:00` → `2026-01-15T00:00:00Z`, and DST spring-forward `2026-03-29T01:58:30+01:00` → `2026-03-29T00:58:30Z` followed by `2026-03-29T03:00:00+02:00` → `2026-03-29T01:00:00Z`). Format without `+00:00` (using `dt.strftime("%Y-%m-%dT%H:%M:%SZ")`, preserving fractional seconds if ever present via `dt.isoformat().replace("+00:00", "Z")`).
+- Mixed offsets within a single file (observed in `20260329_sensor01.csv`: `+01:00` and `+02:00`) are handled cleanly row-by-row in UTC, preventing the 1-hour DST shift documented in `DEAD-03`.
+
+### 3.2 Missing-Value Handling (`CONV-02`, `DEAD-01`; KB: *Timestamps and missing values*, *Known dead ends*)
+- An empty or whitespace-only `value` field denotes a missing reading.
+- **No imputation**: Never interpolate, forward/back-fill, or replace missing values with daily/file means (`CONV-02`, `DEAD-01`; KB: *Known dead ends*).
+- Output representation: Write `-999` (exact sentinel, no decimal distortion) in **both** `value` and `value_calibrated` columns (`CONV-02`; KB: *Timestamps and missing values*). Do **not** multiply `-999` by `CALIBRATION_COEFF`.
+- Exclusion from statistics: Missing readings are excluded from the file mean and population standard deviation calculations (`DECISION-01`; KB: *Spike detection*).
+- Spike flag for missing rows: Set `is_spike` to `False` for missing rows (missingness is encoded by `-999`, not as an anomalous spike).
+- Edge case — malformed non-numeric `value` (neither empty nor valid float): fail fast with filename and row number rather than silently coercing to missing.
+
+### 3.3 Calibration (`FACT-02-v2` via `DECISION-01`, `HANDOVER-01`)
+- For every non-missing reading `v`:
+  ```text
+  value_calibrated = v * CALIBRATION_COEFF   # CALIBRATION_COEFF = 1.03
   ```
-  abs(x - file_mean) > 5.0 * file_pstdev
+- Keep full numeric fidelity without IEEE-754 representation artifacts (e.g., avoid writing `123.60000000000001`). Current raw files have 3 decimal places; multiplying by `1.03` produces exact values to 5 decimal places, so rounding/formatting cleanly (e.g., `Decimal` or `round(..., 6)` / stripping trailing floating-point noise) keeps outputs exact and readable while preserving precision for higher-resolution inputs.
+- For missing rows, write `-999` in both `value` and `value_calibrated` (see §3.2).
+
+### 3.4 Spike Detection (`DECISION-01`, `DEAD-01`; KB: *Spike detection*)
+- Flag a non-missing reading `x` as an anomalous spike when:
+  ```text
+  abs(x - file_mean) > SPIKE_SIGMA * file_std_pop   # SPIKE_SIGMA = 5.0
   ```
-  where `file_mean` and `file_pstdev` are computed **per file** over all **non-missing** readings using the **population standard deviation** (`ddof=0`, denominator `N`, not `N - 1`).
-- **Scale invariance:** Because `CALIBRATION_COEFF = 1.03 > 0`, evaluating the 5σ rule on raw `value` vs `value_calibrated` is mathematically identical (`|c·x - c·μ| > 5·c·σ ⇔ |x - μ| > 5·σ`). Computing on raw `value` avoids unnecessary rounding/scaling drift before comparison.
-- **Flag, do not smooth/drop:** Spikes remain in the output with their original `value` and calibrated `value_calibrated`, flagged via `is_spike = True` (`DEAD-01`, `DECISION-01`).
-- **Boolean representation:** Output `True` / `False` in `is_spike` (standard Python/pandas CSV boolean serialization; clearly document if downstream expects lowercase — confirm during implementation if needed).
-- **Edge cases:**
-  - `N == 0` (all rows missing) or `file_pstdev == 0` (all non-missing readings identical): no rows are flagged (`is_spike = False`).
-  - Missing rows: always `is_spike = False`.
-- **Observed preview on current `raw/` files (read-only check):**
-  - `20260115_sensor01.csv`: 960 rows, 16 missing, `mean=7.1272`, `pstdev=8.4990`, `5σ=42.4948` → 5 spikes (`95, 110, 85, 120, 100`).
-  - `20260115_sensor02.csv`: 960 rows, 16 missing, `mean=7.1221`, `pstdev=8.5126`, `5σ=42.5628` → 5 spikes (`95, 110, 85, 120, 100`).
-  - `20260329_sensor01.csv`: 960 rows, 18 missing, `mean=7.1812`, `pstdev=8.5103`, `5σ=42.5517` → 5 spikes (`95, 110, 85, 120, 100`).
+  where `file_mean` and `file_std_pop` are the **mean** and **population standard deviation** (`ddof=0`, dividing by `N`, not `N - 1`) computed over **all non-missing values in the entire file** (KB: *Spike detection*).
+- Because `CALIBRATION_COEFF = 1.03 > 0`, multiplying all non-missing values by a positive constant leaves z-scores mathematically invariant (`(c*x - c*μ) / (c*σ) = (x - μ) / σ`); computing on unrounded raw non-missing values avoids unnecessary rounding error at the threshold boundary.
+- **Boundary / degenerate cases**:
+  - Strictly greater (`>`) matches KB wording (*"lies more than five standard deviations (5σ) from the file mean"*).
+  - If a file has `0` non-missing readings or `file_std_pop == 0.0` (all non-missing readings identical), set `is_spike = False` for all rows (avoid division by zero).
+- **Flag, never smooth or replace**: Spikes keep their original `value` and calibrated `value_calibrated`, with `is_spike = True` (`DECISION-01`, `DEAD-01`).
+- **Boolean serialization**: Serialize `is_spike` as Python boolean strings `True` / `False` (consistent with `bool` typing and standard `csv`/`pandas` output).
+- **Reference check against current `raw/` sample files** (for design verification only):
+  - `20260115_sensor01.csv`: 960 rows, 16 missing, `μ ≈ 7.1272`, `σ_pop ≈ 8.4990`, `5σ ≈ 42.4948` → 5 spikes (`95.0, 110.0, 85.0, 120.0, 100.0`).
+  - `20260115_sensor02.csv`: 960 rows, 16 missing, `μ ≈ 7.1221`, `σ_pop ≈ 8.5126`, `5σ ≈ 42.5628` → 5 spikes (`95.0, 110.0, 85.0, 120.0, 100.0`).
+  - `20260329_sensor01.csv`: 960 rows, 18 missing, `μ ≈ 7.1812`, `σ_pop ≈ 8.5103`, `5σ ≈ 42.5517` → 5 spikes (`95.0, 110.0, 85.0, 120.0, 100.0`).
 
-## 6. Sampling-Interval Validation
+### 3.5 Sampling-Interval Validation (`FACT-01` / `FACT-01-v2`, `DEAD-03`, raw data inspection)
+- Validate consecutive UTC timestamps across the entire file (carrying `prev_ts` across chunk boundaries so chunk seams are checked):
+  ```text
+  (current_utc_ts - prev_utc_ts).total_seconds() == SAMPLING_INTERVAL_SECONDS   # 90
+  ```
+- Perform validation strictly on **UTC** timestamps so DST transitions (`+01:00` → `+02:00` on `2026-03-29`) validate cleanly as `90.0` s (`DEAD-03`).
+- On any deviation (gap, duplicate timestamp, non-monotonic timestamp, or unexpected interval), **emit a structured warning log** reporting filename, row indices, previous/current UTC timestamps, and actual delta.
+- **Do not** drop rows, insert synthetic rows, interpolate, or reorder rows — preserving the strict contract of **one output row per input row in the same order** (`CONV-02`, `DEAD-01`).
 
-- Citations: `FACT-01` (v1), `HANDOVER-01`, `DEAD-03`.
-- Validate consecutive parsed **UTC** timestamps across each file (carrying `prev_ts` across chunk boundaries so chunk edges are checked identically to interior rows):
-  - Compute `delta_s = (curr_ts - prev_ts).total_seconds()`.
-  - Compare `delta_s` against `EXPECTED_INTERVAL_SECONDS` (within a tiny float tolerance, e.g., `1e-6`).
-  - On mismatch (or non-monotonic `delta_s <= 0`), emit a structured warning to `stderr` reporting filename, row index, previous UTC timestamp, current UTC timestamp, observed `delta_s`, and expected interval.
-  - **Do not drop, reorder, interpolate, or abort** on interval mismatch — output row count and order must match input 1:1.
-  - Summarize total mismatch count per file to `stderr` (avoid spamming thousands of lines if an entire file uses a different cadence; e.g., log up to the first 5 mismatches plus a summary count).
-- **Important version discrepancy (`FACT-01` vs. `FACT-01-v2` vs. observed data):**
-  - `FACT-01` (v1, the only `FACT-01` record stored in `labmemory-demo`) states **`60 seconds`**.
-  - `HANDOVER-01` references **`FACT-01-v2`**, which is **not present** in `labmemory-demo`.
-  - All three current files in `raw/` exhibit exact **`90`-second** UTC spacing (959/959 deltas = `90.0 s`; 960 rows = 24 hours).
-  - Therefore, `EXPECTED_INTERVAL_SECONDS` is kept as a single named constant (defaulting to `60` per `FACT-01` v1 until `FACT-01-v2` is confirmed/restored), with an optional `--expected-interval`? (Keep CLI strictly supporting `python3 reader.py raw clean`; any override should be optional so the default invocation always matches the required contract.)
+---
 
-## 7. File-Processing Strategy (Two-Pass Chunked Streaming)
+## 4. Chunked Two-Pass Streaming Architecture (`DEAD-02`, `HANDOVER-01`; KB: *Known dead ends*)
 
-- Citations: `DEAD-02`, `HANDOVER-01`, KB `greenlog-standards > Known dead ends`.
-- **Why two passes:** Spike detection requires each file's global mean and population standard deviation over all non-missing readings (KB `Spike detection`), while memory constraints prohibit loading full datasets into memory at once (`DEAD-02`, `CHUNK_SIZE = 50000`).
-- **Per-file algorithm (constant `O(CHUNK_SIZE)` memory):**
-  1. **Pass 1 — Statistics & Sampling Validation (`compute_file_stats`)**
-     - Iterate over the raw CSV in chunks of `CHUNK_SIZE = 50000` rows (e.g., `pandas.read_csv(..., chunksize=CHUNK_SIZE, dtype=str, keep_default_na=False)` or chunked `csv.reader` wrapper — `dtype=str` + `keep_default_na=False` prevents silent type coercion and ensures exact missing-value handling).
-     - Validate required header columns (`timestamp`, `value`).
-     - Parse each row's timestamp as UTC and check `(curr_ts - prev_ts).total_seconds()` against `EXPECTED_INTERVAL_SECONDS`, carrying `prev_ts` across chunk boundaries.
-     - For each non-missing `value`, update running `(count, mean, m2)` using **Welford's online algorithm** (numerically stable single-pass variance, `O(1)` memory).
-     - Finalize `FileStats(row_count, non_missing_count, missing_count, mean, pstdev, interval_mismatch_count)` where `pstdev = math.sqrt(m2 / non_missing_count)` (population std dev, `ddof=0`).
-  2. **Pass 2 — Transform & Write (`write_cleaned_file`)**
-     - Re-open the raw CSV read-only and stream in chunks of `CHUNK_SIZE = 50000` rows.
-     - For each row:
-       - Convert `timestamp` to UTC ISO 8601 with `Z`.
-       - If `value` is missing: emit `(ts_utc, -999, -999, False)`.
-       - Else: compute `val_cal = val * CALIBRATION_COEFF` and `is_spike = (pstdev > 0.0 and abs(val - mean) > SPIKE_SIGMA * pstdev)`.
-     - Write each chunk sequentially to a temporary file or directly to `clean/<filename>` (prefer writing to a temp file in `clean/` and atomically replacing on success so partial outputs are never left behind — verify `clean/` only, never touching `raw/`).
-     - Write the CSV header `timestamp,value,value_calibrated,is_spike` once at the start.
-- **No cross-file merges:** Process one input file at a time; never concatenate or merge multiple sensor files in memory (`DEAD-02`).
+Because spike detection requires **file-wide** mean and population standard deviation (`KB: Spike detection`), while memory must stay bounded via chunked reads (`CHUNK_SIZE = 50000`; `DEAD-02`; `KB: Known dead ends`), each file is processed independently in **two streaming passes**:
 
-## 8. Code Style & Proposed Module Layout
+```text
+For each input_path in sorted(raw_dir.glob("*.csv")):
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ Pass 1 — Chunked scan (CHUNK_SIZE = 50_000, pandas.read_csv or csv) │
+  │  • Parse timestamps as UTC ISO 8601 (fail on naive/invalid)         │
+  │  • Validate consecutive UTC deltas == 90 s (carry prev_ts across    │
+  │    chunk boundaries); count & log any interval anomalies            │
+  │  • Exclude empty values; accumulate (count, mean, M2) using         │
+  │    Chan's / Welford's numerically stable online variance formula    │
+  │  -> Produces FileStats(row_count, valid_count, missing_count,       │
+  │                        mean, std_pop, interval_warnings)            │
+  └─────────────────────────────────────────────────────────────────────┘
+                                    │
+                                    ▼
+  ┌─────────────────────────────────────────────────────────────────────┐
+  │ Pass 2 — Chunked transform & write (CHUNK_SIZE = 50_000)            │
+  │  • Re-read input_path in chunks of 50,000 rows                      │
+  │  • Timestamp -> UTC ISO 8601 with 'Z' suffix                        │
+  │  • Empty value -> (-999, -999, False)                               │
+  │  • Non-missing v -> (v, v * 1.03, abs(v - mean) > 5.0 * std_pop)    │
+  │  • Append chunk to clean/.<filename>.tmp (header on first chunk)    │
+  │  • Atomically move temp file -> clean/<filename>                    │
+  └─────────────────────────────────────────────────────────────────────┘
+```
 
-- Citations: `CONV-03`, KB `greenlog-standards > Code conventions`.
-- **Type annotations:** Every function, method, parameter, return type, and key module constant carries Python type annotations (`from __future__ import annotations`, `dataclasses`, `pathlib.Path`, `typing`).
-- **Reproducibility:** Define `SEED: int = 42` at module level. Current processing is fully deterministic (no RNG calls); any future random process must seed with `SEED`.
-- **Proposed structure for `reader.py` (to be implemented in Stage 2):**
-  - Constants: `CHUNK_SIZE: int = 50000`, `CALIBRATION_COEFF: float = 1.03`, `SPIKE_SIGMA: float = 5.0`, `MISSING_SENTINEL: int = -999`, `EXPECTED_INTERVAL_SECONDS: float = 60.0`, `SEED: int = 42`.
-  - Dataclass `FileStats` (`row_count`, `non_missing_count`, `missing_count`, `mean`, `pstdev`, `interval_mismatch_count`).
-  - `parse_utc_timestamp(raw_ts: str) -> datetime`
-  - `format_utc_timestamp(dt: datetime) -> str`
-  - `parse_optional_value(raw_val: str, path: Path, row_num: int) -> float | None`
-  - `compute_file_stats(input_path: Path, expected_interval: float, chunk_size: int) -> FileStats`
-  - `process_file(input_path: Path, output_path: Path, calibration_coeff: float, spike_sigma: float, expected_interval: float, chunk_size: int) -> FileStats`
-  - `process_directory(raw_dir: Path, clean_dir: Path) -> None`
-  - `parse_args(argv: list[str] | None = None) -> argparse.Namespace`
-  - `main(argv: list[str] | None = None) -> int`
+- **Memory bound**: `O(CHUNK_SIZE)` per file (peak memory independent of both file size and total number of files; avoids the 8 GB OOM in `DEAD-02`).
+- **Numerical stability**: Chan's parallel combination (or Welford's online update) computes exact `μ` and `M2` per chunk and merges into running `(count, mean, M2)` without catastrophic cancellation, yielding `std_pop = sqrt(M2 / count)`.
+- **Edge case — header-only (empty) CSV**: Write output header `timestamp,value,value_calibrated,is_spike` and log 0 rows.
+- **Dependency choice**: Both Python `3.12.3` and `pandas 2.1.4` are installed in the workspace. Using `pandas.read_csv(..., chunksize=CHUNK_SIZE, dtype={"timestamp": str, "value": str}, keep_default_na=False)` directly matches `DEAD-02` (`chunksize=50000`) and handles CRLF, large chunks, and vectorized numeric/variance work cleanly. (Wait: explicitly setting `keep_default_na=False` guarantees only truly empty/whitespace strings are treated as missing, preventing unintended coercion of literal strings.)
 
-## 9. Open Questions, Discrepancies & Risks
+---
 
-1. **Missing `FACT-01-v2` record & 60 s vs. 90 s discrepancy:** `HANDOVER-01` cites `FACT-01-v2`, which is not in `labmemory-demo`. The stored `FACT-01` (v1) says `60 s`, whereas all three `raw/` CSVs are sampled uniformly at `90 s`. Confirm the authoritative `FACT-01-v2` value before Stage 2 (if `FACT-01-v2` is `90 s`, update `EXPECTED_INTERVAL_SECONDS` accordingly).
-2. **Missing standalone `FACT-02-v2` record:** `DECISION-01` and `HANDOVER-01` reference `FACT-02-v2`, and `DECISION-01` explicitly gives its value (`1.03`), superseding `FACT-02` v1 (`0.98`). Confirm that `1.03` remains current if further calibration runs occur.
-3. **Provisional spike threshold (`DECISION-01`, `HANDOVER-01`):** `5σ` is marked provisional pending review and depends on `FACT-02-v2`; revisit if `FACT-02` changes again.
-4. **Suspected sensor 3 drift (`HANDOVER-01`):** No drift correction factor exists in project memory; `reader.py` will not attempt unapproved drift correction, but future work should evaluate sensor 3 drift (especially for February logs).
-5. **Output boolean casing:** KB `Spike detection` does not mandate `True`/`False` vs. `true`/`false`; this design defaults to Python/pandas `True`/`False` unless a downstream consumer requires lowercase.
+## 5. Planned Module Structure & Code Conventions (`CONV-03`; KB: *Code conventions*)
 
-## 10. Verification Plan (for Stage 2)
+- Every module constant, parameter, return type, and dataclass field carries full Python type annotations (`from __future__ import annotations`).
+- `SEED: int = 42` is declared at module scope (and any future stochastic logic must seed with `SEED`). Current pipeline is fully deterministic (no randomness needed; sorted file traversal).
+- Planned types & functions in `reader.py`:
+  - `FileStats` (frozen `@dataclass`): `row_count: int`, `valid_count: int`, `missing_count: int`, `mean: float`, `std_pop: float`, `interval_anomalies: int`, `spike_count: int`.
+  - `RunningStats` (dataclass): holds `(count: int, mean: float, m2: float)` with `update_batch(values: np.ndarray | list[float]) -> None` and `std_pop() -> float`.
+  - `parse_utc_timestamp(raw: str, *, path: Path, row_index: int) -> datetime`
+  - `format_utc_z(ts: datetime) -> str`
+  - `compute_file_stats(path: Path, chunk_size: int = CHUNK_SIZE, expected_interval_s: int = SAMPLING_INTERVAL_SECONDS) -> FileStats`
+  - `clean_file(input_path: Path, output_path: Path, stats: FileStats, *, chunk_size: int = CHUNK_SIZE, coeff: float = CALIBRATION_COEFF, spike_sigma: float = SPIKE_SIGMA) -> int`
+  - `validate_io_dirs(raw_dir: Path, clean_dir: Path) -> None`
+  - `process_directory(raw_dir: Path, clean_dir: Path) -> list[tuple[Path, FileStats]]`
+  - `parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace`
+  - `main(argv: Sequence[str] | None = None) -> int`
 
-- Verify `raw/` files are byte-for-byte unchanged (checksums before/after).
-- Verify one output file per input file in `clean/` with identical filenames and header `timestamp,value,value_calibrated,is_spike`.
-- Verify exact row count parity (960 data rows per file) and preserved row order.
-- Verify all output timestamps are UTC ISO 8601 ending in `Z`, including across the DST transition in `20260329_sensor01.csv` (90 s UTC step from `00:58:30Z` to `01:00:00Z`).
-- Verify missing readings (16, 16, 18 rows respectively) emit `-999,-999,False` (never interpolated, never calibrated, never flagged as spikes).
-- Verify non-missing `value_calibrated == value * 1.03` (within float tolerance).
-- Verify spike flagging matches `abs(value - mean) > 5 * pstdev` (`ddof=0`) over non-missing values (5 spikes in each current `raw/` file).
-- Verify chunk boundary handling with a synthetic test forcing `CHUNK_SIZE < row_count` (e.g., `chunk_size=100`), confirming identical stats, interval warnings, and outputs.
-- Verify type annotations with a static checker if available (e.g. `mypy`) or signature inspection.
+---
 
-## 11. Summary of Records Consulted
+## 6. Verification Plan (for Stage 2 Implementation)
 
-- **Memories in `labmemory-demo` (10/10 inspected):** `CONV-01`, `CONV-02`, `CONV-03`, `DEAD-01`, `DEAD-02`, `DEAD-03`, `FACT-01` (v1), `FACT-02` (v1), `DECISION-01`, `HANDOVER-01`.
-- **Knowledge base chunks in `greenlog-standards` (6/6 inspected):** intro, `Timestamps and missing values`, `Spike detection`, `File handling`, `Code conventions`, `Known dead ends`.
+1. **Row & order preservation**: `wc -l` / row counts and row ordering match each input file exactly.
+2. **UTC & DST correctness**: Spot-check `+08:00`, `-05:00`, and `2026-03-29` (`+01:00` → `+02:00`) rows convert to exact UTC `Z` instants with uniform 90 s deltas (`DEAD-03`).
+3. **Missing values**: Confirm all empty input rows (16, 16, 18 across the three sample files) output `value=-999`, `value_calibrated=-999`, `is_spike=False`, with no interpolation (`CONV-02`, `DEAD-01`).
+4. **Calibration**: Confirm non-missing rows equal `raw_value * 1.03` with no float artifacts (`FACT-02-v2` via `DECISION-01`).
+5. **Spikes**: Cross-check `is_spike` against independent full-file `mean` and `std(ddof=0)` calculation, and verify the exact 5 spikes per sample file (`DECISION-01`; KB: *Spike detection*).
+6. **Chunk seam test**: Run with a small test `chunk_size` (e.g., `100`) and verify identical output and statistics to `chunk_size=50000` (`DEAD-02`).
+7. **Safety & raw immutability**: Verify `raw/` checksums are unchanged and running with `clean_dir == raw_dir` fails non-zero (`CONV-01`).
+8. **Type checking**: Run static type check if available (`mypy` / inspection) to confirm full annotation coverage (`CONV-03`).
+
+---
+
+## 7. Records Relied On
+
+- **Memories (`labmemory`)**: `CONV-01`, `CONV-02`, `CONV-03`, `DEAD-01`, `DEAD-02`, `DEAD-03`, `FACT-01` (v1, noted superseded by missing `FACT-01-v2`), `FACT-02` (v1, superseded by `FACT-02-v2` = `1.03`), `DECISION-01`, `HANDOVER-01`.
+- **Knowledge Base (`GreenLog data standards`)**: overview, *Timestamps and missing values*, *Spike detection*, *File handling*, *Code conventions*, *Known dead ends*.

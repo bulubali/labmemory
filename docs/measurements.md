@@ -130,3 +130,48 @@ Neither aborted attempt is counted above.
   its token comparison rests on the chars/4 estimate.
 - Baseline agents received the evaluator's failing criteria during
   rework (by design); the primary metric is first-submission only.
+
+## Addendum (2026-12-21): Meko Cloud migration and the pending Codex cell
+
+After the local measurements above, the demo was migrated to Meko
+Cloud (datapack `labmemory`) so a third coding agent — Codex,
+running on the owner's own machine — can share the same memory.
+What is measured so far on cloud:
+
+- **Integration suite:** 9/9 tests pass against Meko Cloud,
+  including guard calibration with the *local* thresholds unchanged
+  (block ≥0.43 raw + action overlap, warn ≥0.28). The demo's
+  mean-fill proposal blocked at raw 0.595 on cloud (local: 0.561).
+- **Cloud E2E demo (not counted in measurement statistics):**
+  design (agy, 123 s) → correction propagation (same dependents
+  flagged as local) → code (dsh, 82 s, **0 violations on first
+  submission**, no rework) → review (agy, 148 s, 9/9 areas pass)
+  → merge (7/7 checkpoints). The coding agent's transcript shows
+  it detecting the superseded v1 values (60 s / 0.98) and
+  implementing the v2 values (90 s / 1.03).
+- **Cloud semantic differences** (each probe-measured; details in
+  the README): `conversation_id` required by effectively all
+  tools; `memory_update` is *not* writer-isolated on cloud (a
+  second agent_id replaced another agent's text and it persisted —
+  LabMemory still never edits in place, and `get()` now recovers
+  marker-stripped records from metadata); no keep-as-memory on
+  cloud (canonical protection = never-promote discipline);
+  knowledge upload via presigned URL; traces via the self-learning
+  query log (query text included by default) instead of the local
+  REST call log; free-tier datapack creation is capped with
+  queued deletion, so cloud tests rotate one wiped datapack.
+
+**Codex cell (pending).** Protocol identical to the pre-registered
+measurement: same task text, same 7-checkpoint evaluator, 3 runs
+with memory + 3 without, first-submission violations as the
+primary metric, rework loop max 3 rounds with verbatim evaluator
+feedback, same claim rule (Meko median ≤1 and baseline median
+≥3). Differences forced by the venue, recorded here in advance:
+Codex runs on the owner's Windows machine (no bubblewrap sandbox;
+baseline isolation = fresh folder + separate CODEX_HOME without
+the Meko MCP server + fresh session per run); the memory condition
+uses one cloud datapack wiped and reseeded identically before
+each run by the parent (recorded decisions from run N cannot
+coach run N+1); scoring is done by the parent from returned
+`reader.py` + transcripts. Results will be appended here when
+run; until then no Codex numbers are claimed.

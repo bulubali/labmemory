@@ -27,21 +27,104 @@ from labmemory import (
 
 DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "greenlog.json"
 
-_MEKO_BACKEND = os.environ.get("LABMEMORY_BACKEND") == "meko"
+_MEKO_BACKEND = os.environ.get("LABMEMORY_BACKEND") in ("meko", "meko-cloud")
+_CLOUD_BACKEND = os.environ.get("LABMEMORY_BACKEND") == "meko-cloud"
 _meko_stores: list[MekoStore] = []
 _meko_counter = 0
 
 
+def _wipe_cloud_datapack(store: MekoStore) -> None:
+    """Delete every memory in a reusable cloud test datapack.
+
+    Meko Cloud's free tier caps concurrent datapacks and deletion is
+    queued, so cloud tests reuse two fixed datapacks and wipe them
+    (memory_delete_all is scoped per agent_id) instead of churning
+    create/delete. Knowledge documents are left in place: uploads
+    dedupe by content hash and test assertions use unique markers.
+    """
+    agent_ids = set()
+    page = 1
+    while True:
+        data = store._tool(
+            "memory_get_all",
+            {
+                "conversation_id": store.conversation_id,
+                "datapack_id": store.datapack_id,
+                "agent_id": store.agent_id,
+                "page": page,
+                "page_size": 100,
+            },
+        )
+        memories = data.get("memories", []) if isinstance(data, dict) else []
+        for memory in memories:
+            if memory.get("agent_id"):
+                agent_ids.add(memory["agent_id"])
+        total_pages = data.get("total_pages", 1) if isinstance(data, dict) else 1
+        if page >= total_pages:
+            break
+        page += 1
+    agent_ids.add(store.agent_id)
+    for agent_id in sorted(agent_ids):
+        store._tool(
+            "memory_delete_all",
+            {
+                "conversation_id": store.conversation_id,
+                "datapack_id": store.datapack_id,
+                "agent_id": agent_id,
+            },
+        )
+    store._uuid_by_record_id.clear()
+
+
+_CLOUD_TEST_DATAPACK = "labmemory-test-cloud"
+_cloud_store_count = 0
+
+
+def _restore_class_seed() -> None:
+    """Wipe the shared cloud test datapack and reseed the class state.
+
+    Used as addCleanup by tests that wipe the datapack for their own
+    isolation, so later class-store tests see the seeded records.
+    """
+    store = MekoStore(_CLOUD_TEST_DATAPACK, backend="cloud")
+    _wipe_cloud_datapack(store)
+    payload = json.loads(DATA_PATH.read_text(encoding="utf-8"))
+    for raw in payload["records"]:
+        store.add(MemoryRecord.from_dict(raw))
+
+
 def _new_meko_store() -> MekoStore:
-    global _meko_counter
+    global _meko_counter, _cloud_store_count
     _meko_counter += 1
+    if _CLOUD_BACKEND:
+        # One reusable datapack (free-tier create quota): every store
+        # wipes it first; rotating tests restore the class seed via
+        # addCleanup(_restore_class_seed).
+        _cloud_store_count += 1
+        store = MekoStore(_CLOUD_TEST_DATAPACK, backend="cloud")
+        _wipe_cloud_datapack(store)
+        _meko_stores.append(store)
+        return store
     name = f"labmemory-test-{os.getpid()}-{int(time.time())}-{_meko_counter}"
-    store = MekoStore(name[:60])
+    store = MekoStore(name[:60], backend="local")
     _meko_stores.append(store)
     return store
 
 
 def tearDownModule() -> None:
+    if _CLOUD_BACKEND:
+        # Reusable datapacks are wiped, not deleted (free-tier quota;
+        # deletion is queued). Final cleanup is a manual step.
+        seen = set()
+        for store in _meko_stores:
+            if store.datapack_id in seen:
+                continue
+            seen.add(store.datapack_id)
+            try:
+                _wipe_cloud_datapack(store)
+            except Exception:
+                pass
+        return
     for store in _meko_stores:
         try:
             store.delete_datapack()
@@ -291,16 +374,24 @@ class TestMekoIntegration(unittest.TestCase):
 
     def test_greenlog_roundtrip_field_equality(self) -> None:
         store = load_greenlog()
+        if _CLOUD_BACKEND:
+            self.addCleanup(_restore_class_seed)
         expected = {
             raw["id"]: MemoryRecord.from_dict(raw).to_dict()
             for raw in self.payload["records"]
         }
         actual = {r.id: r.to_dict() for r in store.list_all()}
         self.assertEqual(actual, expected)
-        # Canonical records are kept on add: none may sit in learnings.
-        learning_text = json.dumps(store.learnings())
-        for record_id in expected:
-            self.assertNotIn(f"[LabMemory {record_id}]", learning_text)
+        if _CLOUD_BACKEND:
+            # Cloud has no keep-as-memory: canonical records must stay
+            # in memory search (never promoted away by add()).
+            hits = store.search("sampling interval seconds", kind="fact")
+            self.assertIn("FACT-01-v2", {h.record.id for h in hits})
+        else:
+            # Canonical records are kept on add: none may sit in learnings.
+            learning_text = json.dumps(store.learnings())
+            for record_id in expected:
+                self.assertNotIn(f"[LabMemory {record_id}]", learning_text)
 
     def test_metadata_roundtrip(self) -> None:
         meta = self.store.metadata_for("DEAD-01")
@@ -316,6 +407,8 @@ class TestMekoIntegration(unittest.TestCase):
 
     def test_enumeration_beyond_twenty(self) -> None:
         store = _new_meko_store()
+        if _CLOUD_BACKEND:
+            self.addCleanup(_restore_class_seed)
         for index in range(25):
             store.add(MemoryRecord(
                 id=f"ENUM-{index:02d}", kind="fact",
@@ -329,16 +422,27 @@ class TestMekoIntegration(unittest.TestCase):
             [r.id for r in records], [f"ENUM-{i:02d}" for i in range(25)]
         )
 
-    def test_cross_agent_update_rejected_but_supersede_works(self) -> None:
+    def test_cross_agent_update_semantics_and_supersede(self) -> None:
         from labmemory.meko_adapter import MekoError
 
         other = MekoStore(
-            self.store.datapack_id, agent_id="labmemory:test-other-agent"
+            self.store.datapack_id,
+            agent_id="labmemory:test-other-agent",
+            backend="cloud" if _CLOUD_BACKEND else "local",
         )
         _meko_stores.append(other)
         memory_uuid = self.store.uuid_for("FACT-01-v2")
         self.assertIsNotNone(memory_uuid)
-        with self.assertRaises(MekoError) as ctx:
+        if _CLOUD_BACKEND:
+            # Measured cloud difference (2026-12-21): memory_update is
+            # not writer-isolated; a second agent_id under the same
+            # account can replace text and the change persists.
+            # LabMemory still never edits in place. Capture the record
+            # first: the foreign edit strips the text marker.
+            from labmemory.meko_adapter import _record_text
+
+            original = self.store.get("FACT-01-v2")
+            self.assertIsNotNone(original)
             other._tool(
                 "memory_update",
                 {
@@ -349,7 +453,45 @@ class TestMekoIntegration(unittest.TestCase):
                     "agent_id": other.agent_id,
                 },
             )
-        self.assertEqual(ctx.exception.code, "not_found")
+            raw = self.store._tool(
+                "memory_get_by_id",
+                {
+                    "memory_id": memory_uuid,
+                    "conversation_id": self.store.conversation_id,
+                    "datapack_id": self.store.datapack_id,
+                    "agent_id": self.store.agent_id,
+                },
+            )
+            self.assertIn("cross-agent edit attempt", raw.get("memory", ""))
+            # The record is hidden from enumeration (marker stripped)
+            # but get() recovers it via the known UUID + metadata.
+            recovered = self.store.get("FACT-01-v2")
+            self.assertIsNotNone(recovered)
+            self.assertEqual(recovered.id, "FACT-01-v2")
+            # Restore canonical text so later tests see the record.
+            self.store._tool(
+                "memory_update",
+                {
+                    "memory_id": memory_uuid,
+                    "text": _record_text(original),
+                    "conversation_id": self.store.conversation_id,
+                    "datapack_id": self.store.datapack_id,
+                    "agent_id": self.store.agent_id,
+                },
+            )
+        else:
+            with self.assertRaises(MekoError) as ctx:
+                other._tool(
+                    "memory_update",
+                    {
+                        "memory_id": memory_uuid,
+                        "text": "cross-agent edit attempt",
+                        "conversation_id": other.conversation_id,
+                        "datapack_id": other.datapack_id,
+                        "agent_id": other.agent_id,
+                    },
+                )
+            self.assertEqual(ctx.exception.code, "not_found")
         corrected = other.supersede("FACT-01-v2", MemoryRecord(
             id="FACT-01-v3", kind="fact",
             title="Sampling interval is 90 seconds (confirmed)",
@@ -390,12 +532,37 @@ class TestMekoIntegration(unittest.TestCase):
             reasoning="FACT-02-v2 confirms coefficient 1.03.",
             seed=f"test-trace-{os.getpid()}",
         )
-        conversation = self.store.conversation(include_messages=True)
+        # Cloud conversation messages ingest asynchronously (~seconds).
+        deadline = time.time() + 30
+        conversation = {}
+        while time.time() < deadline:
+            conversation = self.store.conversation(include_messages=True)
+            if "keep 5-sigma" in json.dumps(conversation):
+                break
+            time.sleep(2)
         self.assertIn("keep 5-sigma", json.dumps(conversation))
         metrics = self.store.metrics()
         self.assertIn("searches", json.dumps(metrics).lower())
-        calls = self.store.calls(agent=self.store.agent_id)
-        self.assertIn("memory_search", json.dumps(calls))
+        if _CLOUD_BACKEND:
+            # Cloud trace evidence: context_search populates the
+            # self-learning query log; token usage records cleanly.
+            self.store.context_search("calibration coefficient spike threshold")
+            deadline = time.time() + 30
+            calls = {}
+            while time.time() < deadline:
+                calls = self.store.calls()
+                if isinstance(calls, dict) and calls.get("total", 0) >= 1:
+                    break
+                time.sleep(2)
+            self.assertGreaterEqual(calls.get("total", 0), 1)
+            usage = self.store.track_token_usage(
+                name="test-trace", input_tokens=10, output_tokens=5,
+                model="test",
+            )
+            self.assertTrue(usage.get("recorded"))
+        else:
+            calls = self.store.calls(agent=self.store.agent_id)
+            self.assertIn("memory_search", json.dumps(calls))
 
     def test_knowledge_upload_and_search(self) -> None:
         import tempfile
@@ -415,6 +582,8 @@ class TestMekoIntegration(unittest.TestCase):
 
     def test_correction_learning_promotion_keeps_canonical(self) -> None:
         store = load_greenlog()
+        if _CLOUD_BACKEND:
+            self.addCleanup(_restore_class_seed)
         report = propagate_correction(store, "FACT-02")
         result = store.promote_correction_summary(report)
         self.assertTrue(result["memory_uuid"])
