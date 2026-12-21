@@ -2,7 +2,7 @@
 
 A cross-agent research memory layer: conventions, recorded dead ends, versioned facts, decisions, and handovers that survive across agent sessions — so a fresh agent doesn't re-try failed approaches, doesn't compute with stale values, and doesn't need the previous agent's chat transcript to continue the work.
 
-> **Status (2026-12-21): working Meko integration on local Meko and Meko Cloud + dual-agent demo.** `MekoStore` is implemented against a local Meko 1.20261215.0 instance and against Meko Cloud (`backend="cloud"`); the full test suite passes on both (35 tests in-memory/local including GreenLog round-trip field equality, cross-agent supersession, guard calibration on real Meko scores, knowledge upload/search, artifact round-trip, correction-learning promotion, and decision-trace checks; 9/9 integration tests on Meko Cloud). Two different coding agents (Antigravity CLI / Gemini and DeepSeek Harness / DeepSeek) share one datapack in the GreenLog demo under `demo/greenlog/` — demo of record on Meko Cloud, with a third agent (Codex, on the owner's machine) scheduled to review against the same cloud datapack. This repository is being built as a ContextCon entry (theme 01, "Remember Everything"; submission deadline 18 January 2027, 01:30 Asia/Shanghai). All data is synthetic (GreenLog); nothing here is production software, and there are no users to report. Measured results are labelled with their method; estimates are labelled estimates.
+> **Status (2026-12-21): working Meko integration on local Meko and Meko Cloud + three-agent demo.** `MekoStore` is implemented against a local Meko 1.20261215.0 instance and against Meko Cloud (`backend="cloud"`); the full test suite passes on both (35 tests in-memory/local including GreenLog round-trip field equality, cross-agent supersession, guard calibration on real Meko scores, knowledge upload/search, artifact round-trip, correction-learning promotion, and decision-trace checks; 9/9 integration tests on Meko Cloud). Three different coding agents share one datapack in the GreenLog demo under `demo/greenlog/` — Antigravity CLI (Gemini) and DeepSeek Harness (DeepSeek) on the VM, and Codex (GPT) on the owner's own Windows PC against the same Meko Cloud datapack (demo of record on cloud): Codex read the corrected values from memory, reviewed the merged reader, wrote its review back, and blocked a mean-fill proposal citing the recorded dead end — both write-backs verified by independent read-back. This repository is being built as a ContextCon entry (theme 01, "Remember Everything"; submission deadline 18 January 2027, 01:30 Asia/Shanghai). All data is synthetic (GreenLog); nothing here is production software, and there are no users to report. Measured results are labelled with their method; estimates are labelled estimates.
 
 ## The problem
 
@@ -92,7 +92,7 @@ The `MemoryStore` protocol (`add`, `get`, `search` with relevance scores, `super
 | Conversations | One conversation per store session; decision turns carry plan + reasoning + LabMemory metadata | Demo |
 | Decision traces | Local: call log (`/calls`, including which memory ids each search returned) + conversation decision turns + datapack metrics; call *contents* are owner-gated in Settings. Cloud: self-learning query log carries query text/band/best score by default + conversation turns + `track_token_usage` markers + describe/status metrics | Demo (both backends) |
 | Postgres inside context | Local edition: not available (measured: SQLite + sqlite-vec, no SQL tool). Cloud: vendor-documented YugabyteDB (Postgres-compatible) backend; measured connection fields empty on the shared tier and no SQL surface exposed, so the claim is API-level storage on a Postgres-compatible backend only — no direct Postgres use claimed | Documented finding (both backends) |
-| Sharing | Two different coding agents read/write one datapack (local and cloud); promoted summaries are visible to all agents as collective knowledge with provenance. On cloud the same datapack is reachable from another machine: a third agent (Codex) segment against the cloud datapack is prepared and pending execution | Demo; Codex segment pending |
+| Sharing | Two different coding agents read/write one datapack (local and cloud); promoted summaries are visible to all agents as collective knowledge with provenance. On cloud the same datapack is reachable from another machine: a third agent (Codex, on the owner's Windows PC) read the corrected values from the cloud datapack, reviewed the merged reader, and wrote its review and a guard-block verdict back — both verified by independent read-back | Demo (three agents, two machines, one cloud datapack) |
 
 ## Quickstart
 
@@ -107,7 +107,7 @@ LABMEMORY_BACKEND=meko-cloud python3 -m unittest discover -s tests -v # integrat
 
 The demo builds the GreenLog store in code (the same records are in `data/greenlog.json` as a loadable snapshot: 10 logical entries stored as 12 records, since each corrected fact keeps its superseded v1). The local Meko suite runs against throwaway `labmemory-test-*` datapacks it creates and deletes; the cloud suite reuses one datapack with wipe-and-reseed rotation (free-tier create quota). `MekoStore` reads its Bearer token at runtime from `MEKO_TOKEN`/`MEKO_API_KEY` or the local MCP config file; on cloud it talks to a local relay that injects the credential, so no key is present in agent configs. Tokens are never committed (see `.gitignore`).
 
-The GreenLog dual-agent demo (`demo/greenlog/`: design → correction → code → review → merge across two coding agents sharing one datapack) and the pre-registered baseline-vs-memory measurement are documented in `docs/measurements.md`.
+The GreenLog three-agent demo (`demo/greenlog/`: design → correction → code → review → merge across two coding agents sharing one datapack, then a third agent reviewing from another machine against the cloud datapack) and the pre-registered baseline-vs-memory measurement are documented in `docs/measurements.md`.
 
 ## Measured results (2026-12-21)
 
@@ -127,6 +127,19 @@ agent; protocol and raw numbers in `docs/measurements.md`):
   limits are stated in `docs/measurements.md` — including an
   aborted first attempt whose isolation breach was caught and
   fixed with sandboxing before the counted runs.
+- **Third agent (Codex, cloud):** measured under the same
+  protocol on Meko Cloud (3 + 3 runs, first submission only):
+  baseline median **6/7**, Meko median **2/7**. The
+  pre-registered claim rule (Meko median ≤1) is therefore
+  **not met for Codex** — both remaining failures are form-level
+  (a required-but-unused `SEED = 42` constant not declared; the
+  90 s interval written as `timedelta(seconds=90)`, which the
+  checker does not recognise, while the behavioural gap warning
+  fired). Every value checkpoint passes with memory (calibration
+  error 0.000000, spikes tp=15 fp=0 fn=0). Codex with memory used
+  *more* client-reported tokens (median 43,026 vs 28,641;
+  memory-search overhead, no rework loop to offset it). Full
+  Codex table and isolation notes in `docs/measurements.md`.
 
 ## Token comparison: method and limits
 
@@ -146,22 +159,22 @@ All demo data is synthetic. "GreenLog" is a fictional greenhouse light-sensor lo
 
 Done (2026-12-21): Meko smoke + `MekoStore` implementation (local and
 cloud backends), guard calibration, dual-agent E2E demo (local, then
-cloud as demo of record), pre-registered measurements (local).
-Remaining:
+cloud as demo of record), pre-registered measurements (local), and
+the third-agent segment: Codex reviewed the merged reader and
+returned a guard-block verdict against the cloud datapack from the
+owner's own machine (write-backs verified by read-back), plus 3+3
+Codex measurement cells under the same protocol (results in
+`docs/measurements.md`; claim rule not met for Codex — median 2,
+both failures form-level). Remaining:
 
-1. **Third-agent segment (Codex):** brief prepared for the owner to
-   run Codex on his own machine against the cloud datapack (review
-   of the merged reader + guard-evidence check), plus 3+3
-   measurement cells under the same protocol. Results land in
-   `docs/measurements.md` when run.
-2. **Demo video** (<5 min): guard block, correction propagation,
+1. **Demo video** (<5 min): guard block, correction propagation,
    cross-agent design→code, Traces replay. On cloud, traces carry
    query text by default (self-learning query log), so no
    owner-toggle decision is needed before recording.
-3. **Presentation + submission package:** slides, working demo
+2. **Presentation + submission package:** slides, working demo
    link, public repo with setup instructions, metrics doc
    (`docs/measurements.md`). Publication is the owner's decision.
-4. **Hardening:** mirror-direction demo run (dsh designs, agy
+3. **Hardening:** mirror-direction demo run (dsh designs, agy
    codes) as supporting evidence.
 
 ## Layout

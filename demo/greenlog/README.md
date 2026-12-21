@@ -83,10 +83,17 @@ handover artifact.
    thresholds, no recalibration needed).
 4. The reviewer independently cites the promoted correction
    summaries — the learning loop is visible to a third session.
-5. A third agent (Codex, on the owner's own machine) is scheduled
-   to review this merged reader against the same cloud datapack;
-   its segment brief ships with the submission package. Results
-   will be reported in `../../docs/measurements.md` when run.
+5. A third agent (Codex, on the owner's own Windows machine)
+   reviewed this merged reader against the same cloud datapack:
+   it read the corrected values from memory (90 s / 1.03, citing
+   `FACT-01-v2` / `FACT-02-v2`), passed all review areas, wrote
+   the review back as `[CODEX-REVIEW-01]`, and blocked the
+   mean-fill proposal citing `DEAD-01` + `CONV-02`
+   (`[CODEX-GUARD-CHECK]`) — both write-backs verified by
+   independent read-back. Its 3+3 measurement cells are reported
+   in `../../docs/measurements.md` (baseline median 6, Meko
+   median 2; the pre-registered claim rule is not met for Codex,
+   both remaining failures form-level).
 
 ## Local run (2026-12-21, superseded by the cloud run)
 
