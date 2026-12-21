@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.meko/
+mcp_config.json
+*.token
+.env
+clean/
