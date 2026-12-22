@@ -53,6 +53,6 @@ stored on your site.
    add them to a custom agent in Rovo Studio and ask "What is the
    current sensor poll interval?" or "Should we fill missing
    readings with the daily mean?" Third-party MCP clients can
-   connect at `https://mcp.atlassian.com/forge/<appId>` after a
+   connect at `https://mcp.atlassian.com/forge/15496d7b-7978-4e64-89c7-af5380e09501` after a
    site admin enables the tools under Atlassian Administration →
    Apps → Connected apps.
