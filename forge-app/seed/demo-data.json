@@ -1,0 +1,121 @@
+{
+  "note": "Synthetic GreenLog-style demo records. No real project data. Mirrored as SEED_RECORDS in src/index.js so the resolver can lazy-seed Forge storage on first run; keep the two in sync if edited.",
+  "records": [
+    {
+      "body": "Current agreed settings for the GreenLog sensor fleet: poll every 90 seconds, apply calibration factor 1.03 to raw readings before aggregation.",
+      "createdAt": "2026-12-10T09:00:00.000Z",
+      "createdBy": "demo",
+      "id": "fact-poll-current",
+      "issueKeys": [
+        "GREEN-12"
+      ],
+      "kind": "fact",
+      "references": [],
+      "status": "current",
+      "supersededBy": null,
+      "supersedes": "fact-poll-old",
+      "tags": [
+        "polling",
+        "calibration",
+        "sensor",
+        "interval"
+      ],
+      "title": "GreenLog sensor poll interval and calibration factor",
+      "value": "90s / 1.03"
+    },
+    {
+      "body": "Superseded settings: poll every 60 seconds, calibration factor 0.98. Replaced after the December drift check showed systematic under-reading.",
+      "createdAt": "2026-11-02T09:00:00.000Z",
+      "createdBy": "demo",
+      "id": "fact-poll-old",
+      "issueKeys": [
+        "GREEN-12",
+        "GREEN-7"
+      ],
+      "kind": "fact",
+      "references": [],
+      "status": "superseded",
+      "supersededBy": "fact-poll-current",
+      "supersedes": null,
+      "tags": [
+        "polling",
+        "calibration",
+        "sensor",
+        "interval"
+      ],
+      "title": "GreenLog sensor poll interval and calibration factor (old)",
+      "value": "60s / 0.98"
+    },
+    {
+      "body": "Do not retry: filling missing sensor readings with the daily mean smoothed real spikes, hid two genuine overheating events, and produced false-negative alerts. Gaps must stay visible as gaps; use explicit gap flags instead.",
+      "createdAt": "2026-11-20T09:00:00.000Z",
+      "createdBy": "demo",
+      "id": "deadend-daily-mean-fill",
+      "issueKeys": [
+        "GREEN-21"
+      ],
+      "kind": "dead-end",
+      "references": [],
+      "status": "active",
+      "supersededBy": null,
+      "supersedes": null,
+      "tags": [
+        "missing-data",
+        "fill",
+        "daily-mean",
+        "imputation",
+        "gaps"
+      ],
+      "title": "Daily-mean fill for missing sensor readings",
+      "value": null
+    },
+    {
+      "body": "The Q3 energy estimate in GREEN-7 was computed using poll interval 60s and calibration factor 0.98. If those settings are superseded, this estimate must be recomputed before it is quoted again.",
+      "createdAt": "2026-11-25T09:00:00.000Z",
+      "createdBy": "demo",
+      "id": "note-q3-estimate-old-value",
+      "issueKeys": [
+        "GREEN-7"
+      ],
+      "kind": "note",
+      "references": [
+        "fact-poll-old"
+      ],
+      "status": "active",
+      "supersededBy": null,
+      "supersedes": null,
+      "tags": [
+        "estimate",
+        "energy",
+        "report"
+      ],
+      "title": "Q3 energy estimate computed with the old 60s / 0.98 settings",
+      "value": null
+    },
+    {
+      "body": "Decided after the daily-mean fill dead end: pipelines emit an explicit gap flag for missing readings and charts render gaps as breaks, never as interpolated or averaged values.",
+      "createdAt": "2026-11-27T09:00:00.000Z",
+      "createdBy": "demo",
+      "id": "decision-gap-flags",
+      "issueKeys": [
+        "GREEN-21",
+        "GREEN-12"
+      ],
+      "kind": "decision",
+      "references": [
+        "deadend-daily-mean-fill"
+      ],
+      "status": "active",
+      "supersededBy": null,
+      "supersedes": null,
+      "tags": [
+        "missing-data",
+        "gaps",
+        "pipeline",
+        "charts"
+      ],
+      "title": "Missing readings stay as explicit gaps",
+      "value": null
+    }
+  ]
+}

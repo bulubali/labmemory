@@ -1,0 +1,171 @@
+# LabMemory for Jira — Atlassian Forge manifest
+# Feasibility skeleton only. Not registered, not deployed, not installed.
+# `forge register` (XU's Atlassian account step) generates and fills in app.id.
+# Do not invent an app id by hand; register replaces/creates it.
+#
+# Modules:
+# - jira:issuePanel — the in-Jira LabMemory panel (facts, dead ends,
+#   correction propagation, handover memo).
+# - rovo:mcp + action — the same memory exposed as tools that Rovo agents
+#   and MCP-compatible clients can invoke (Codegeist "Best app with
+#   Atlassian MCP" requires tools exposed via the rovo:mcp module).
+#   Tool runtime needs Rovo activated on the site; unverified locally.
+
+modules:
+  jira:issuePanel:
+    - key: labmemory-issue-panel
+      resource: main
+      resolver:
+        function: resolver
+      render: native
+      title: LabMemory
+      icon: https://developer.atlassian.com/platform/forge/images/icons/issue-panel-icon.svg
+  rovo:mcp:
+    - key: labmemory-mcp
+      name: LabMemory MCP
+      tools:
+        - search-team-memory
+        - check-dead-end
+        - get-handover-memo
+        - record-team-memory
+  action:
+    - key: search-team-memory
+      name: Search team memory
+      function: searchTeamMemoryFn
+      actionVerb: GET
+      description: >
+        Search this team's LabMemory records (agreed facts, decisions,
+        dead ends, notes) before answering questions about project
+        settings, prior decisions, or what has already been tried.
+        Use this whenever the user asks what the current agreed value
+        is, why something was decided, or whether an approach was
+        tried before. Results marked superseded must not be quoted.
+      inputs:
+        query:
+          title: Search query
+          type: string
+          required: true
+          description: "Keywords describing what to look up, for example 'sensor poll interval calibration'"
+        issueKey:
+          title: Jira issue key
+          type: string
+          required: false
+          description: "Optional Jira issue key such as GREEN-12 to bias results toward that issue"
+    - key: check-dead-end
+      name: Check proposal against dead ends
+      function: checkDeadEndFn
+      actionVerb: GET
+      description: >
+        Check a proposed approach against the team's recorded dead ends
+        and superseded values before recommending or implementing it.
+        Use this whenever the user proposes a fix, workaround, or
+        implementation approach. If it returns warnings, do not proceed
+        as proposed; tell the user which dead end it resembles.
+      inputs:
+        proposal:
+          title: Proposed approach
+          type: string
+          required: true
+          description: "The approach being considered, in one or two sentences"
+    - key: get-handover-memo
+      name: Get handover memo
+      function: getHandoverMemoFn
+      actionVerb: GET
+      description: >
+        Get the LabMemory handover memo: current facts that may be
+        quoted, dead ends that must not be retried, decisions, notes,
+        and superseded values that must no longer be used. Use this at
+        the start of a task, or when the user asks for project context,
+        status, or a handover summary.
+      inputs:
+        issueKey:
+          title: Jira issue key
+          type: string
+          required: false
+          description: "Optional Jira issue key such as GREEN-12 to scope the memo to that issue"
+    - key: record-team-memory
+      name: Record team memory
+      function: recordTeamMemoryFn
+      actionVerb: CREATE
+      description: >
+        Store a new fact, decision, dead end, or note in LabMemory so
+        teammates and other agents inherit it later. Use this when the
+        user confirms a decision, agrees a new setting, or reports
+        that an approach failed and should not be retried. Only record
+        what the user actually confirmed; never record guesses.
+      inputs:
+        kind:
+          title: Record kind
+          type: string
+          required: true
+          description: "One of: fact, dead-end, decision, note"
+        title:
+          title: Title
+          type: string
+          required: true
+          description: "Short title of the record"
+        body:
+          title: Details
+          type: string
+          required: true
+          description: "What was decided, agreed, or learned, including the reason"
+        value:
+          title: Agreed value
+          type: string
+          required: false
+          description: "For facts, the agreed value such as '90s / 1.03'"
+        issueKey:
+          title: Jira issue key
+          type: string
+          required: false
+          description: "Optional Jira issue key such as GREEN-12 this record belongs to"
+  function:
+    - key: resolver
+      handler: index.handler
+    - key: searchTeamMemoryFn
+      handler: index.searchTeamMemory
+    - key: checkDeadEndFn
+      handler: index.checkDeadEndTool
+    - key: getHandoverMemoFn
+      handler: index.getHandoverMemoTool
+    - key: recordTeamMemoryFn
+      handler: index.recordTeamMemory
+
+resources:
+  - key: main
+    path: src/frontend/index.jsx
+
+app:
+  runtime:
+    name: nodejs24.x
+  # Required for apps defining rovo:mcp (enforced from 2027-01-05;
+  # included now so judging-period deployments are not blocked).
+  # Limits: tag <= 8 chars, description <= 100 chars,
+  # combined keywords <= 50 chars.
+  rovo:
+    tag: labmem
+    description: Team memory tools - search facts, check dead ends, handovers
+    keywords:
+      - team-memory
+      - dead-ends
+      - handover
+  # id: generated by `forge register` — intentionally absent in this skeleton.
+
+permissions:
+  scopes:
+    # read:jira-work — read the current issue's summary/description via the
+    # Jira REST API (api.asApp().requestJira) so getMemories can rank stored
+    # memories by relevance to the issue being viewed. Read-only; no issue
+    # is ever modified by this app.
+    - read:jira-work
+    # storage:app — required by the Forge storage API (key-value store)
+    # where all LabMemory records live. Without this scope every storage
+    # call fails with an authorization error.
+    - storage:app
+    # write:jira-work is deliberately NOT requested: this skeleton never
+    # writes to Jira (no comments, no field edits, no transitions).
+    # Correction propagation only *lists* affected records/issues; a human
+    # decides what to change. Add write:jira-work later only if a future
+    # feature (e.g. posting a handover comment) is explicitly approved.
+    # The rovo:mcp tools need no extra scopes: they read/write the same
+    # KVS store (storage:app) and make no Jira write calls.
